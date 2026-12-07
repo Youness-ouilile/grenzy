@@ -1,0 +1,33 @@
+// Cart-widget spots proven per theme (GLO-648), keyed by Shopify.theme.schema_name.
+// Verbatim copy of THEME_PLACEMENT_CANDIDATES in app/functions/cartWidgetDefaultPlacement.js
+// (where the data comes from); its unit test pins the two together.
+window.__globeThemePlacements = {
+  'athens': [{ s: '.cart-footer', c: 'p' }],
+  'aurora': [{ s: '.cart-drawer-subtotal__main-content', c: 'd' }],
+  'be yours': [{ s: '.cart__footer .js-contents:not(.cart-discount-wrap)', c: 'p', p: 'bottom', sp: 'top' }, { s: '.mini-cart__footer', c: 'd' }],
+  'boutique': [{ s: '.cart-footer__main', c: 'p' }],
+  'broadcast': [{ s: '.cart__foot__inner', c: 'p' }],
+  'concept': [{ s: '.cart__sidebar', c: 'p', l: 'v' }, { s: 'cart-drawer .drawer__footer-bottom', c: 'd' }],
+  'empire': [{ s: '.cart-shipping', c: 'p' }],
+  'enterprise': [{ s: '#cart-summary-and-blocks', c: 'p' }, { s: '#cart-summary', c: 'p' }, { s: '.cart-drawer__checkout-buttons', c: 'd', sp: 'bottom' }],
+  'essence': [{ s: '#Cart .cart-side', c: 'p' }],
+  'fetch': [{ s: '.cart__checkout-wrapper', c: 'p' }],
+  'flex': [{ s: '.cart__checkout', c: 'p' }],
+  'flux': [{ s: '.cart-drawer-footer', c: 'd', p: 'bottom' }],
+  'focal': [{ s: '.cart__recap', c: 'p', sp: 'bottom' }, { s: '.cart__aside-inner', c: 'p' }, { s: '.mini-cart__drawer-footer', c: 'd' }],
+  'impact': [{ s: '.cart-form__totals', c: 'p', p: 'bottom', l: 'v' }, { s: 'cart-drawer [slot="footer"]', c: 'd' }],
+  'impulse': [{ s: '#CartPageForm .cart__checkout-wrapper', c: 'p', sp: 'bottom' }, { s: '#CartDrawer .drawer__footer', c: 'd', sp: 'bottom' }],
+  'local': [{ s: '.cart-section .cart__subtotal-widget', c: 'p' }, { s: '#site-cart-sidebar .sidebar__footer', c: 'd' }],
+  'minimog - os 2.0': [{ s: '.m-cart__summary', c: 'p' }, { s: '.m-cart-drawer__summary', c: 'd' }],
+  'motion': [{ s: '.cart__footer', c: 'p', sp: 'bottom' }, { s: '#CartDrawer .drawer__footer', c: 'd', sp: 'bottom' }],
+  'palo alto': [{ s: '.cart__aside .cart__foot-inner', c: 'p', sp: 'bottom' }, { s: '#cartDrawerCheckoutForm .cart__foot-inner', c: 'd', sp: 'bottom' }],
+  'pipeline': [{ s: '.cart__footer__checkout', c: 'p', sp: 'bottom' }],
+  'prestige': [{ s: '.cart-recap', c: 'p' }],
+  'purity': [{ s: '.main-cart-totals', c: 'p', p: 'bottom' }],
+  'pursuit': [{ s: '#sidebar-cart .Drawer__Footer', c: 'd' }],
+  'starlite': [{ s: '.cart-checkout-inner', c: 'p', sp: 'bottom' }],
+  'symmetry': [{ s: '.checkout-subtotal-container__right', c: 'p', sp: 'bottom' }, { s: '.cart-drawer__footer', c: 'd', sp: 'bottom' }],
+  'warehouse': [{ s: '.cart-recap__notices', c: 'p', p: 'bottom' }, { s: '.mini-cart__recap', c: 'd', sp: 'bottom' }],
+  'wonder': [{ s: '.wt-cart-features--page', c: 'p', p: 'bottom', sp: 'bottom' }],
+  'yuva': [{ s: '.cart-sidebar', c: 'p' }]
+};

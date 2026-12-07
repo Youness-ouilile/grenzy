@@ -1,0 +1,17 @@
+.gz-divider {
+  position: relative;
+  line-height: 0;
+  font-size: 0;
+}
+.gz-divider__svg {
+  display: block;
+  width: 100%;
+  height: var(--dv-h, 88px);
+}
+.gz-divider__svg.is-flip-x { transform: scaleX(-1); }
+.gz-divider__svg.is-flip-y { transform: scaleY(-1); }
+.gz-divider__svg.is-flip-x.is-flip-y { transform: scale(-1, -1); }
+
+@media (max-width: 768px) {
+  .gz-divider__svg { height: var(--dv-hm, 48px); }
+}

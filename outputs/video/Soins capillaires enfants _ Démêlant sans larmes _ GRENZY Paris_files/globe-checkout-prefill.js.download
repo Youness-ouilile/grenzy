@@ -1,0 +1,553 @@
+/**
+ * Checkout address prefill — moved out of pickup-selector.liquid (GLO-518).
+ *
+ * Theme-extension Liquid is capped at 100 KB across every .liquid in the
+ * extension, and the block had grown to within 55 bytes of it. This IIFE is
+ * self-contained: it exports nothing, and reads only globals the block sets
+ * (window.__globeCart, window.checkoutPrefill, window.globeCartPickupSelectorConfig,
+ * window.__globeSelectionGate). Loaded with `defer`, so it runs after the
+ * block's inline script and globe-cart-widget.js (GLO-646) have defined those.
+ *
+ * The one Liquid value it used (a per-shop button-replace delay) now arrives as
+ * window.__globeCheckoutReplaceDelay, set inline by the block. Kept as its own
+ * global rather than a field on window.checkoutPrefill, whose shape comes from
+ * a merchant metafield and is not guaranteed to be an object.
+ */
+  // ========================================
+  // CHECKOUT ADDRESS PREFILL
+  // ========================================
+  // Intercept checkout to prefill pickup point address
+  (function() {
+    const LOG = '[Globe Prefill]';
+    // Diagnostic logging is gated behind window.__globeDebug / ?globe_debug —
+    // in normal operation these logs fired on every scan pass and every cart
+    // event, adding real main-thread cost on slow devices.
+    const glog = window.__globeCart.log;
+    const checkoutPrefill = window.checkoutPrefill || { enabled: true, customCheckoutSelector: '' };
+
+    // Button replacement below is shared with the checkout gate, so this module
+    // still runs when prefill is off but the gate is on. Only the prefill work
+    // itself is skipped in that case.
+    const prefillEnabled = checkoutPrefill.enabled !== false;
+    const gateEnabled = !!(window.globeCheckoutGateConfig && window.globeCheckoutGateConfig.enabled);
+    // GLO-645: the local pickup card rides the same Cart-API sync to open
+    // checkout on Store pickup, whatever the address prefill setting says.
+    const localPickupEnabled = !!(window.globeLocalPickupConfig && window.globeLocalPickupConfig.enabled);
+    const syncEnabled = prefillEnabled || localPickupEnabled;
+    if (!syncEnabled && !gateEnabled) {
+      glog(LOG, 'Prefill disabled via settings and no checkout gate — skipping.');
+      return;
+    }
+    if (!prefillEnabled) {
+      glog(LOG, 'Prefill disabled via settings — running for the checkout gate only.');
+    }
+    glog(LOG, 'Initialising. Full checkoutPrefill config:', JSON.stringify(checkoutPrefill));
+
+    // Cached cart data to avoid multiple fetches during checkout
+    let prefillData = null;
+    let isRedirecting = false; // Flag to prevent multiple redirects
+
+    // CART-API PREFILL (GLO-290) — the supported mechanism
+    //
+    // Shopify no longer honors `checkout[shipping_address][...]` URL params.
+    // Instead we push the pickup-point address into the cart itself through
+    // our app proxy (Storefront Cart API: cartBuyerIdentityUpdate +
+    // cartDeliveryAddressesAdd with selected/oneTimeUse). Checkout then
+    // prefills natively from the cart — no URL params, no button hijacking
+    // needed. The legacy URL-param path below is kept as a harmless fallback
+    // until this is confirmed in production, then it can be deleted.
+    const PREFILL_SYNC_KEY = 'globePrefillSyncKey';
+    let lastPrefillSyncKey = (function () {
+      try { return sessionStorage.getItem(PREFILL_SYNC_KEY) || ''; }
+      catch (e) { return ''; }
+    })();
+    function setPrefillSyncKey(key) {
+      lastPrefillSyncKey = key;
+      try { sessionStorage.setItem(PREFILL_SYNC_KEY, key); } catch (e) { /* private mode */ }
+    }
+
+    // Backwards compatibility: the Cart-API prefill runs ONLY for shops whose
+    // cart-config reports cartApiEnabled (i.e. the shop has re-authorized with
+    // the unauthenticated checkout scopes and no kill-switch is set). Every
+    // other shop behaves exactly as before this feature existed — zero extra
+    // requests, legacy URL-param path untouched.
+    let cartApiPrefillOff = false; // sticky per page load once ruled out
+    // GLO-510: true once cart-config confirms Cart-API prefill is live. Then the
+    // address rides in the (clearable) cart and we must NOT append legacy
+    // checkout[shipping_address] URL params — Shopify freezes those into the
+    // session immutably, defeating the switch-to-home clear.
+    //
+    // Resolved as soon as the cart holds a pickup point (updatePrefillCache),
+    // not on every page load (GLO-642): without a point there is no prefillData,
+    // and every path that reads this flag does nothing then. A checkout click
+    // that beats the response is covered by the race guard in redirectToCheckout.
+    let cartApiActive = false;
+    let cartApiResolving = false;
+    function resolveCartApiActive() {
+      if (cartApiResolving) return;
+      cartApiResolving = true;
+      (window.__globeCart.getShopConfig ? window.__globeCart.getShopConfig() : Promise.resolve(null))
+        .then(function (cfg) { if (cfg && cfg.checkoutPrefill && cfg.checkoutPrefill.cartApiEnabled === true) cartApiActive = true; });
+    }
+
+    // Push the current selection into the cart via the app proxy. Deduped by
+    // (cart token + point + phone) so repeated cart events cost nothing.
+    // point = null means "clear" — remove our previously synced address.
+    // local = true is the local pickup card (GLO-645): drop our address and
+    // ask checkout to open on Store pickup. force = true skips the dedupe.
+    // Returns the write in flight (or undefined), which the checkout waits for.
+    let pendingSync = null;
+    // A local pickup write that went through on this page. Checkout can only
+    // put SHIPPING back once the customer has left for it, so until then the
+    // preference is still ours and needs no resend.
+    let localWrittenThisPage = false;
+    function trackSync(write) {
+      const tracked = write.catch(function () {}).then(function () {
+        if (pendingSync === tracked) pendingSync = null;
+      });
+      pendingSync = tracked;
+    }
+    function syncCartPrefill(cart, point, local, force) {
+      const apiBaseUrl = (window.globeCartPickupSelectorConfig || {}).apiBaseUrl;
+      if (cartApiPrefillOff || !apiBaseUrl || !cart || !cart.token) return;
+
+      const phone = cart.attributes?.customer_phone || '';
+      let key, body;
+
+      if (local) {
+        key = cart.token + '|local';
+        let lastPointAddr = null;
+        try { lastPointAddr = JSON.parse(sessionStorage.getItem('globeLastPointAddr') || 'null'); } catch (e) { /* ignore */ }
+        body = { cartToken: cart.token, mode: 'local', clearAddress: lastPointAddr || undefined };
+      } else if (point) {
+        const a = point.addressObject;
+        const countryCode = String(a.country || point.countryCode || '').toUpperCase();
+        if (!/^[A-Z]{2}$/.test(countryCode)) {
+          glog(LOG, 'Cart-API prefill skipped — no usable country code for point:', point.id);
+          return;
+        }
+        key = cart.token + '|pickup|' + (point.id || a.street) + '|' + phone;
+        body = {
+          cartToken: cart.token,
+          buyer: { phone: phone || undefined, countryCode: countryCode },
+          address: {
+            address1: a.street,
+            address2: a.address2 || undefined,
+            city: a.city,
+            zip: a.zip || undefined,
+            countryCode: countryCode,
+          },
+        };
+        // GLO-510: remember the point address we synced so a later clear can
+        // tell the server exactly which cart address to remove — the checkout
+        // session materialises it as a non-oneTimeUse address our preference
+        // match can miss otherwise.
+        try { sessionStorage.setItem('globeLastPointAddr', JSON.stringify(body.address)); } catch (e) { /* private mode */ }
+      } else {
+        // Only clear if we previously synced a pickup address for this cart, or
+        // local pickup — the server then puts the checkout back on shipping.
+        if (lastPrefillSyncKey.indexOf(cart.token + '|pickup|') !== 0 &&
+            lastPrefillSyncKey !== cart.token + '|local') return;
+        key = cart.token + '|clear';
+        let lastPointAddr = null;
+        try { lastPointAddr = JSON.parse(sessionStorage.getItem('globeLastPointAddr') || 'null'); } catch (e) { /* ignore */ }
+        body = { cartToken: cart.token, clear: true, clearAddress: lastPointAddr || undefined };
+      }
+
+      // Nothing new to sync — skip before even touching /cart-config.
+      if (key === lastPrefillSyncKey && !force) return;
+
+      const getShopConfig = window.__globeCart.getShopConfig;
+      const write = (getShopConfig ? getShopConfig() : Promise.resolve(null)).then(function (shopConfig) {
+        if (!shopConfig) return; // cart-config unavailable — try again on the next event
+        if (shopConfig.checkoutPrefill?.cartApiEnabled !== true) {
+          cartApiPrefillOff = true;
+          glog(LOG, 'Cart-API prefill not enabled for this shop — legacy path only.');
+          return;
+        }
+
+        cartApiActive = true; // confirmed live — legacy URL-param path stays off
+        setPrefillSyncKey(key);
+        glog(LOG, 'Cart-API prefill sync →', local ? 'local pickup' : point ? 'set ' + (point.id || '') : 'clear');
+
+        return fetch(apiBaseUrl + '/checkout-prefill', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (res) {
+            if (res && res.ok) {
+              localWrittenThisPage = !!local;
+              glog(LOG, 'Cart-API prefill synced.', res);
+            } else if (res && (res.reasonCode === 'SCOPE_MISSING' || res.reasonCode === 'DISABLED' || res.reasonCode === 'STOREFRONT_UNAVAILABLE')) {
+              // Capability ruled out server-side — stop asking this page load.
+              cartApiPrefillOff = true;
+              setPrefillSyncKey('');
+              glog(LOG, 'Cart-API prefill unavailable (' + res.reasonCode + ') — legacy path only.');
+            } else {
+              // Transient failure — reset so the next cart event retries.
+              setPrefillSyncKey('');
+              glog(LOG, 'Cart-API prefill rejected:', res && res.reasonCode);
+            }
+          })
+          .catch(function (err) {
+            setPrefillSyncKey('');
+            glog(LOG, 'Cart-API prefill request failed:', err);
+          });
+      });
+      trackSync(write);
+      return write;
+    }
+
+    // GLO-645: a checkout opened while the local pickup write is still in
+    // flight lands on Ship (seen live: the click aborted the request), and so
+    // does one opened after checkout itself put SHIPPING back on the cart — the
+    // dedupe key still says local, so nothing would resend it. Before leaving
+    // for checkout, let the last write finish; with local pickup chosen and no
+    // local write on this page yet, send it once more past the dedupe; after
+    // leaving local, make sure SHIPPING went out. Capped, so a slow proxy never
+    // holds the customer on the cart page.
+    const SETTLE_TIMEOUT_MS = 3000;
+    function settleBeforeCheckout() {
+      if (!localPickupEnabled) return Promise.resolve();
+      // A card clicked a moment ago may still be writing its choice to the cart
+      // (seen live: checkout read "home" while "local" was on its way). Read the
+      // cart only after that write — the block publishes it for this.
+      const cardWrite = (window.__globeCart && window.__globeCart.pendingDeliveryWrite) || Promise.resolve();
+      const settle = cardWrite
+        .catch(function () {})
+        .then(function () { return fetch('/cart.js'); })
+        .then(function (r) { return r.json(); })
+        .then(function (cart) {
+          return (pendingSync || Promise.resolve()).then(function () {
+            const method = cart && cart.attributes && cart.attributes.globe_DeliveryMethod;
+            if (method === 'local') {
+              if (localWrittenThisPage && lastPrefillSyncKey === cart.token + '|local') return;
+              return syncCartPrefill(cart, null, true, true);
+            }
+            if (cart && lastPrefillSyncKey === cart.token + '|local') {
+              let point = null;
+              if (method === 'pickup' && prefillEnabled) {
+                try { point = JSON.parse(cart.attributes.globe_PickupPointData); } catch (e) { point = null; }
+                if (!point || !point.addressObject || !point.addressObject.street || !point.addressObject.city) point = null;
+              }
+              return syncCartPrefill(cart, point, false);
+            }
+          });
+        })
+        .catch(function () {});
+      return Promise.race([settle, new Promise(function (resolve) { setTimeout(resolve, SETTLE_TIMEOUT_MS); })]);
+    }
+
+    // Pre-fetch and cache cart data when delivery method changes to 'pickup'
+    // This ensures data is ready immediately when checkout is clicked
+    function updatePrefillCache() {
+      glog(LOG, 'updatePrefillCache() called');
+      window.__globeCart.fetchCart()
+        .then(cart => {
+          const deliveryMethod = cart.attributes?.globe_DeliveryMethod;
+          const pickupPointData = cart.attributes?.globe_PickupPointData;
+          glog(LOG, 'Cart fetched — deliveryMethod:', deliveryMethod, '| hasPickupPointData:', !!pickupPointData);
+
+          if (deliveryMethod === 'local' && localPickupEnabled) {
+            prefillData = null;
+            syncCartPrefill(cart, null, true);
+          } else if (prefillEnabled && deliveryMethod === 'pickup' && pickupPointData) {
+            try {
+              const point = JSON.parse(pickupPointData);
+              glog(LOG, 'Parsed pickup point:', point?.name, '| addressObject:', point?.addressObject);
+              
+              // Validate required fields
+              if (point.addressObject && point.addressObject.street && point.addressObject.city) {
+                // Build URL parameters (only address fields, not name)
+                const params = new URLSearchParams();
+
+                params.append('checkout[shipping_address][address1]', point.addressObject.street);
+                if (point.addressObject.address2) {
+                  params.append('checkout[shipping_address][address2]', point.addressObject.address2);
+                }
+                params.append('checkout[shipping_address][city]', point.addressObject.city);
+                params.append('checkout[shipping_address][zip]', point.addressObject.zip);
+                params.append('checkout[shipping_address][country]', point.addressObject.country || point.countryCode);
+                if (cart.attributes?.customer_phone) {
+                  params.append('checkout[shipping_address][phone]', cart.attributes.customer_phone);
+                }
+                
+                prefillData = params.toString();
+                glog(LOG, 'prefillData ready:', prefillData);
+                resolveCartApiActive();
+
+                // Primary path: write the address into the cart itself so
+                // checkout prefills natively (URL params above are legacy).
+                syncCartPrefill(cart, point);
+              } else {
+                prefillData = null;
+                syncCartPrefill(cart, null);
+                console.warn(LOG, 'addressObject incomplete — prefillData cleared. addressObject:', point.addressObject);
+              }
+            } catch (error) {
+              prefillData = null;
+              syncCartPrefill(cart, null);
+              console.error(LOG, 'Error parsing pickup point data:', error);
+            }
+          } else {
+            prefillData = null;
+            syncCartPrefill(cart, null);
+            glog(LOG, 'No pickup point selected — prefillData cleared.');
+          }
+        })
+        .catch(err => {
+          console.error(LOG, 'Error fetching cart:', err);
+        });
+    }
+    
+    // Leaves for checkout once the cart's delivery preference is settled.
+    let settlingCheckout = false;
+    function redirectToCheckout(baseUrl) {
+      if (settlingCheckout) return;
+      settlingCheckout = true;
+      settleBeforeCheckout().then(function () {
+        settlingCheckout = false;
+        goToCheckout(baseUrl);
+      });
+    }
+
+    // Helper to redirect to checkout with prefill
+    function goToCheckout(baseUrl) {
+      glog(LOG, 'redirectToCheckout() called — baseUrl:', baseUrl, '| isRedirecting:', isRedirecting, '| hasPrefillData:', !!prefillData, '| cartApiActive:', cartApiActive);
+
+      // GLO-510: Cart-API shop — bare checkout; the cart carries the address.
+      // Appending URL params would freeze it into the session (clear can't undo).
+      if (cartApiActive) { window.location.href = baseUrl; return; }
+
+      if (!prefillData) { window.location.href = baseUrl; return; }
+
+      // Guard only applies when we have prefill data (the async URL-building path).
+      // A stale true value is reset by the timeout below so the user can retry.
+      if (isRedirecting) {
+        console.warn(LOG, 'Already redirecting — ignoring duplicate call.');
+        return;
+      }
+
+      isRedirecting = true;
+      // Safety reset: if the browser never navigates away within 5 s (e.g. pop-up
+      // blocker, back-button, network issue) the user can click again.
+      setTimeout(function() { isRedirecting = false; }, 5000);
+
+      // GLO-510 race guard: cartApiActive false may just mean /cart-config has
+      // not resolved yet (buyer clicked checkout right after returning to cart).
+      // Resolve it BEFORE choosing — URL params would freeze the address in the
+      // session and defeat the switch-to-home clear.
+      const goBare = function () { cartApiActive = true; window.location.href = baseUrl; };
+      const goLegacy = function () {
+        window.location.href = baseUrl + (baseUrl.includes('?') ? '&' : '?') + prefillData;
+      };
+      (window.__globeCart.getShopConfig ? window.__globeCart.getShopConfig() : Promise.resolve(null))
+        .then(function (cfg) {
+          if (cfg && cfg.checkoutPrefill && cfg.checkoutPrefill.cartApiEnabled === true) goBare();
+          else goLegacy();
+        }).catch(goLegacy);
+    }
+    
+    // Update cache initially and when cart changes
+    if (syncEnabled) updatePrefillCache();
+    
+    // Refresh the prefill cache on cart changes via the shared debounced
+    // pipeline — one user action = one refresh, regardless of how many cart
+    // event names fire (previously each of the 3 names scheduled its own
+    // fetch). detail.cart from our own dispatches has already seeded the
+    // shared fetch cache, so this usually costs no network request at all.
+    window.__globeCart.onCartEvent(function () {
+      if (syncEnabled) {
+        glog(LOG, 'Cart event burst — refreshing prefill cache.');
+        updatePrefillCache();
+      }
+      // The gate follows the same pipeline: one user action, one recompute.
+      if (window.__globeSelectionGate) window.__globeSelectionGate.refresh();
+    });
+    
+    // PRIMARY APPROACH: checkout button replacement
+    //
+    // Instead of racing to intercept events on someone else's button (which
+    // fails when themes attach their own capture-phase stopImmediatePropagation
+    // handlers or navigate programmatically), we clone the button, preserve
+    // all its classes / attributes so theme CSS still applies perfectly, then
+    // swap the original out and the clone in. We own the clone's click handler
+    // from the start — no competing listeners, no event timing issues.
+
+    // WeakSet so GC can reclaim clones that disappear from the DOM
+    const replacedButtons = new WeakSet();
+
+    function replaceCheckoutButton(btn) {
+      // Skip buttons we already own or that were replaced in a previous scan
+      if (replacedButtons.has(btn) || btn.dataset.globeCheckout) {
+        glog(LOG, 'Skipping already-replaced button:', btn.name || btn.id || btn.className || btn.textContent?.trim().substring(0, 40));
+        return;
+      }
+      if (!btn.parentNode) {
+        console.warn(LOG, 'Button has no parentNode — cannot replace:', btn);
+        return;
+      }
+
+      const label = btn.name || btn.id || btn.className || btn.textContent?.trim().substring(0, 40);
+      glog(LOG, 'Replacing checkout button:', label, '| tag:', btn.tagName, '| type:', btn.type, '| outerHTML snippet:', btn.outerHTML.substring(0, 120));
+
+      // Deep clone preserves every class, inline style, aria-* and data-* attr
+      // so the theme's CSS rules continue to apply without any changes.
+      const clone = btn.cloneNode(true);
+      clone.dataset.globeCheckout = 'true';
+
+      // The clone keeps the original `type`. Themes style by it (Shapes ships
+      // `.push-btn__surface:not(input[type=submit]) { pointer-events: none }`),
+      // so turning a submit into a button made the click fall through to the
+      // parent and our handler never ran (GLO-980). It cannot submit anyway:
+      // the click handler below always calls preventDefault first, and
+      // Enter in a field only dispatches a click on it.
+      clone.removeAttribute('form');
+
+      clone.addEventListener('click', function(e) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        // Nothing is saved yet and the cards are on screen: explain instead of
+        // leaving. The button looks inactive but still receives this click, so
+        // the customer gets a reason rather than silence.
+        const gate = window.__globeSelectionGate;
+        if (gate && gate.isBlocked()) {
+          glog(LOG, 'Clone click blocked — no delivery choice saved yet.');
+          gate.reportBlocked();
+          return;
+        }
+        glog(LOG, 'Clone click fired — calling redirectToCheckout. prefillData:', !!prefillData);
+        redirectToCheckout('/checkout');
+      });
+
+      btn.parentNode.replaceChild(clone, btn);
+      replacedButtons.add(clone);
+      // Themes re-render checkout buttons on every cart update; a fresh clone
+      // starts unstyled and has to pick up the gate's current state.
+      if (window.__globeSelectionGate) window.__globeSelectionGate.refresh();
+      glog(LOG, '✓ Button replaced successfully:', label);
+    }
+
+    function scanAndReplaceCheckoutButtons(trigger) {
+      // Standard Shopify checkout button patterns
+      const selectors = [
+        'button[name="checkout"]',
+        'input[name="checkout"][type="submit"]',
+        'input[name="checkout"][type="image"]',
+      ];
+
+      // Merchant-configured custom selector (may be comma-separated)
+      if (checkoutPrefill.customCheckoutSelector) {
+        checkoutPrefill.customCheckoutSelector.split(',').forEach(function(s) {
+          const trimmed = s.trim();
+          if (trimmed) selectors.push(trimmed);
+        });
+      }
+
+      // :not([data-globe-checkout]) keeps us from re-processing our own clones
+      const query = selectors.map(function(s) { return s + ':not([data-globe-checkout])'; }).join(', ');
+      const found = document.querySelectorAll(query);
+      glog(LOG, 'scanAndReplaceCheckoutButtons() — trigger:', trigger || 'unknown', '| selectors:', selectors, '| unprocessed buttons found:', found.length);
+      found.forEach(replaceCheckoutButton);
+    }
+
+    // Per-shop delay (ms) added to every initial scan to avoid racing a slow
+    // theme that replaces the button after our code runs.
+    // TODO: expose as a merchant setting in the Cart Widget admin UI.
+    const CHECKOUT_REPLACE_DELAY = window.__globeCheckoutReplaceDelay || 0;
+
+    // Run immediately (or after the per-shop delay), then again at staggered
+    // delays to catch buttons rendered by AJAX cart drawers, section refreshes,
+    // or lazy-loaded theme JS.
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', () => {
+        if (CHECKOUT_REPLACE_DELAY > 0) {
+          setTimeout(() => scanAndReplaceCheckoutButtons('DOMContentLoaded'), CHECKOUT_REPLACE_DELAY);
+        } else {
+          scanAndReplaceCheckoutButtons('DOMContentLoaded');
+        }
+      });
+    } else {
+      if (CHECKOUT_REPLACE_DELAY > 0) {
+        setTimeout(() => scanAndReplaceCheckoutButtons('immediate'), CHECKOUT_REPLACE_DELAY);
+      } else {
+        scanAndReplaceCheckoutButtons('immediate');
+      }
+    }
+    setTimeout(() => scanAndReplaceCheckoutButtons('timeout-500ms'),  500  + CHECKOUT_REPLACE_DELAY);
+    setTimeout(() => scanAndReplaceCheckoutButtons('timeout-1500ms'), 1500 + CHECKOUT_REPLACE_DELAY);
+    setTimeout(() => scanAndReplaceCheckoutButtons('timeout-3000ms'), 3000 + CHECKOUT_REPLACE_DELAY);
+
+    // FALLBACK A: anchor-style checkout links  (<a href="/checkout">)
+    // These are not replaced above; a document-level capture listener is the
+    // right tool for anchors because their href is what the browser acts on.
+    document.addEventListener('click', function(e) {
+      let target = e.target;
+      while (target && target !== document) {
+        if (target.tagName === 'A' && target.href && target.href.includes('/checkout') && !target.dataset.globeCheckoutOverlay) {
+          glog(LOG, 'Fallback A (anchor click) — href:', target.href, '| hasPrefillData:', !!prefillData);
+          if (!cartApiActive && prefillData) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            redirectToCheckout(target.href);
+            return;
+          }
+        }
+        target = target.parentElement;
+      }
+    }, true);
+
+    // FALLBACK B: form submissions
+    // Safety net for any checkout button we did not manage to replace (e.g.
+    // injected after our last delayed scan).
+    document.addEventListener('submit', function(e) {
+      const form = e.target;
+      if (form.action?.includes('/checkout') || form.id === 'cart-form' || form.name === 'cart' || form.id === 'cart') {
+        glog(LOG, 'Fallback B (form submit) — form.action:', form.action, '| form.id:', form.id, '| hasPrefillData:', !!prefillData);
+        if (!cartApiActive && prefillData) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          redirectToCheckout('/checkout');
+        }
+      }
+    }, true);
+
+    // MutationObserver: re-scan whenever cart-like elements are added to the
+    // DOM (AJAX cart drawers opening, section re-renders, mini-cart updates)
+    let scanScheduled = false;
+    const observer = new MutationObserver(function(mutations) {
+      if (scanScheduled) return;
+      for (let i = 0; i < mutations.length; i++) {
+        const added = mutations[i].addedNodes;
+        for (let j = 0; j < added.length; j++) {
+          const node = added[j];
+          if (node.nodeType !== Node.ELEMENT_NODE) continue;
+          // A bare <img> can never be or contain a checkout button — skipping
+          // it stops fly-to-cart animation clones (e.g. IMG.tcart-fly, added
+          // and removed on every add-to-cart) from re-triggering full scans.
+          if (node.tagName === 'IMG') continue;
+          // node.id is an SVGAnimatedString (object) on SVG elements, not a string,
+          // so guard against calling .includes() on it.
+          const nodeId = typeof node.id === 'string' ? node.id : '';
+          const isCartRelated =
+            nodeId.includes('cart') ||
+            (typeof node.className === 'string' && node.className.includes('cart')) ||
+            node.querySelector?.('[name="checkout"], button[name="checkout"]');
+          if (isCartRelated) {
+            glog(LOG, 'MutationObserver — cart-related node added:', node.tagName, nodeId || node.className, '— scheduling scan.');
+            scanScheduled = true;
+            setTimeout(function() {
+              scanScheduled = false;
+              scanAndReplaceCheckoutButtons('MutationObserver');
+            }, 100);
+            return;
+          }
+        }
+      }
+    });
+
+    observer.observe(document.body, { childList: true, subtree: true });
+
+  })();

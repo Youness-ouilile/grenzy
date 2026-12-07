@@ -1,0 +1,117 @@
+// Globe — drops a saved pickup point the shop no longer offers (GLO-734)
+//
+// Cart attributes outlive a carrier change: a point picked before the merchant
+// moved its rates to another carrier stays in the cart. The card keeps showing
+// it, checkout is prefilled with its address, and orders/create then rejects
+// it (no shipping method for its carrier), so the order ships to the point's
+// address with no point on it (BE STRIDE BE-1812). Once per page, a cart
+// holding a point is checked against /cart-config; a point whose carrier no
+// longer maps a rate for its country is cleared and the customer picks again.
+// So is a point the storefront country moved away from (AF-625).
+// Anything uncertain (no config, no carrier list) keeps the point.
+(function () {
+  'use strict';
+  if (window.__globeStalePoint) return;
+
+  // Same rule as shippingMethodsFor() on the server: the country's methods,
+  // else "all"; without a country, any mapped method.
+  function servesCountry(carrier, country) {
+    var methods = (carrier && carrier.shippingMethods) || {};
+    if (!country) {
+      return Object.keys(methods).some(function (k) { return methods[k] && methods[k].length > 0; });
+    }
+    return !!((methods[country] && methods[country].length) || (methods.all && methods.all.length));
+  }
+
+  // The storefront's country now: Shopify moves it with the checkout address.
+  function storefrontCountry() {
+    var cfg = window.globeCartPickupSelectorConfig || window.globeShippingRatesConfig || {};
+    return String(cfg.localizationCountry || cfg.country || '').toLowerCase();
+  }
+
+  function isStale(point, shopConfig, currentCountry) {
+    if (!point) return false;
+    var country = String(point.countryCode || (point.addressObject && point.addressObject.country) || '').toLowerCase();
+    // Picked in one country, the storefront now in another the point is not in
+    // (AF-625: German point, then a French address at checkout — the card kept
+    // the point at the French pickup price). A point picked on purpose in
+    // another country than the storefront's stays until the country changes.
+    if (point.pickedIn && currentCountry && currentCountry !== point.pickedIn && currentCountry !== country) return true;
+    if (!shopConfig || !Array.isArray(shopConfig.carriers)) return false;
+    var carriers = shopConfig.carriers.filter(Boolean);
+    // The instance the point was picked from decides while it still exists. A
+    // deleted one falls back to the carrier code, which is all orders/create
+    // matches on — a re-added instance of the same carrier keeps the point.
+    var own = point.providerShopId && carriers.find(function (c) { return c.id === point.providerShopId; });
+    if (own) return !servesCountry(own, country);
+    if (!point.provider) return false;
+    return !carriers.some(function (c) { return c.code === point.provider && servesCountry(c, country); });
+  }
+
+  // The point a cart holds: its id and the carrier instance it was picked from.
+  function savedPoint(cart) {
+    var attrs = (cart && cart.attributes) || {};
+    var point = null;
+    try { point = JSON.parse(attrs.globe_PickupPointData || 'null'); } catch (e) { point = null; }
+    return { id: String(attrs.globe_PickupPointId || ''), providerShopId: (point && point.providerShopId) || null };
+  }
+
+  var checked = false;
+  function check() {
+    var gc = window.__globeCart;
+    if (checked || !gc || typeof gc.getShopConfig !== 'function') return Promise.resolve(false);
+    checked = true;
+    return gc.fetchCart()
+      .then(function (cart) {
+        var raw = cart && cart.attributes && cart.attributes.globe_PickupPointData;
+        if (!raw) return false;
+        var point;
+        try { point = JSON.parse(raw); } catch (e) { return false; }
+        var currentCountry = storefrontCountry();
+        return Promise.resolve(gc.getShopConfig()).catch(function () { return null; }).then(function (shopConfig) {
+          if (!isStale(point, shopConfig, currentCountry)) return false;
+          var judged = savedPoint(cart);
+          // The customer may have picked a new point while /cart-config was on its
+          // way. Read the cart again, past the shared cache, and clear only the
+          // point that was judged stale.
+          return fetch('/cart.js')
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (fresh) {
+              var now = savedPoint(fresh);
+              if (!fresh || now.id !== judged.id || now.providerShopId !== judged.providerShopId) return false;
+              gc.log('[Globe Cart Widget] saved pickup point no longer offered, clearing it', point.provider, point.providerShopId);
+              return clearPoint(gc);
+            });
+        });
+      })
+      .catch(function () { return false; });
+  }
+
+  function clearPoint(gc) {
+    return fetch('/cart/update.js', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        attributes: {
+          globe_DeliveryMethod: '',
+          globe_PickupPointId: '',
+          globe_PickupPointName: '',
+          globe_PickupPointAddress: '',
+          globe_PickupPointData: '',
+          globe_PickupPointCustomerId: ''
+        }
+      })
+    })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (updated) {
+        if (!updated) return false;
+        gc.seedCart(updated);
+        // The cards redraw from this cart (loadCartState reads detail.cart).
+        window.dispatchEvent(new CustomEvent('cart:updated', { detail: { cart: updated } }));
+        return true;
+      });
+  }
+
+  window.__globeStalePoint = { isStale: isStale, check: check };
+  check();
+})();

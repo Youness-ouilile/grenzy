@@ -1,0 +1,2024 @@
+/**
+ * Globe cart widget: delivery method selector (GLO-646).
+ *
+ * Moved out of the inline <script> in blocks/pickup-selector.liquid so the ~80 KB of logic is a
+ * cached, deferred asset instead of part of every page's HTML. The block keeps what only Liquid can
+ * know in window.__globeCartWidgetBoot, plus the synchronous pieces (window.__globeCart, the
+ * window.GlobeCartWidget theme API and the globeCartPickupSelector stub). This file runs as a
+ * deferred script ahead of globe-checkout-gate.js, globe-checkout-prefill.js, globe-stale-point.js
+ * and globe-cart-events.js, which read the globals it sets below (globeCheckoutGateConfig,
+ * globeCartPickupSelectorConfig, globeLocalPickupConfig).
+ */
+/* global Shopify */
+(function() {
+  'use strict';
+
+  const boot = window.__globeCartWidgetBoot;
+  // No config (stub page) or already started: the block is an app embed, so one widget per page.
+  if (!boot || boot.started || !window.__globeCart) return;
+  boot.started = true;
+
+  const blockId = boot.blockId;
+  
+  // Widget texts: English defaults, replaced by the metafield translation below
+  let texts = {
+    headingText: "Choose delivery method",
+    homeDeliveryText: "Home delivery",
+    homeDeliverySubtext: "",
+    pickupPointsText: "Pickup points",
+    pickupPointsSubtext: "",
+    localPickupText: "Local pickup",
+    localPickupSubtext: "",
+    changeButtonText: "Change",
+    subscriptionDisabledText: "Some methods are not available because your cart contains a subscription.",
+    selectDeliveryText: "Select a delivery option before continuing to checkout."
+  };
+  
+  // The block inlines only the resolved language (GLO-558), see boot.texts in the Liquid.
+  if (boot.texts && typeof boot.texts === 'object') texts = boot.texts;
+  
+  // Placement until the merchant saves one: generic candidates plus the theme
+  // map from globe-theme-placements.js, resolved in getPlacementTargets().
+  // Verbatim copy of app/functions/cartWidgetDefaultPlacement.js (which
+  // explains the lists); its unit test pins both copies.
+  // <auto-placement>
+  const DEFAULT_PLACEMENT_CANDIDATES = [
+    { s: '.cart__footer', c: 'p' },
+    { s: '.cart-drawer__footer', c: 'd' },
+    { s: '.cart-summary__inner', c: 'p' },
+    { s: '.cart-summary', c: 'p', sp: 'bottom' },
+    { s: '.cart-drawer__summary', c: 'd' },
+    { s: '.cart__ctas', c: 'a' }
+  ];
+  function expandPlacementCandidate(t) {
+    return {
+      selector: t.s,
+      position: t.p || 'top',
+      layout: t.l === 'v' ? 'vertical' : 'horizontal',
+      customCss: '',
+      customJs: '',
+      spacing: t.sp || '',
+      context: t.c === 'd' ? 'drawer' : (t.c === 'a' ? 'any' : 'page')
+    };
+  }
+  function autoPlacementCandidates(themeMap, schemaName, onCartPage) {
+    const own = (themeMap || {})[String(schemaName || '').trim().toLowerCase()] || [];
+    const all = own.concat(DEFAULT_PLACEMENT_CANDIDATES.filter(function (d) {
+      return !own.some(function (o) { return o.s === d.s; });
+    })).map(expandPlacementCandidate);
+    const first = onCartPage ? 'page' : 'drawer';
+    return all.filter(function (c) { return c.context === first; })
+      .concat(all.filter(function (c) { return c.context !== first && c.context !== 'any'; }))
+      .concat(all.filter(function (c) { return c.context === 'any'; }));
+  }
+  // </auto-placement>
+  if (!boot.autoPlacementTheme) {
+    // Installed before 19 Oct 2026: the automatic default stays the one these shops always had.
+    // eslint-disable-next-line no-func-assign
+    autoPlacementCandidates = function () { return [expandPlacementCandidate({ s: '.cart__footer', c: 'a' })]; };
+  }
+
+  // Load placement settings from metafield (or resolve the candidates above)
+  let placement = { targets: [] };
+
+  if (boot.placement) {
+    try {
+      const placementData = boot.placement;
+
+      if (placementData && typeof placementData === 'object') {
+        // Support both old format (single selector) and new format (array of targets)
+        if (placementData.targets && Array.isArray(placementData.targets)) {
+          placement = placementData;
+        } else if (placementData.targetSelector) {
+          // Legacy format - convert to new format
+          placement = {
+            targets: [{ 
+              selector: placementData.targetSelector, 
+              position: placementData.insertPosition || 'top' 
+            }]
+          };
+        }
+      }
+    } catch (e) {
+
+    }
+  }
+
+  // Skip empty and unparseable selectors: one used to throw in every
+  // querySelector and the widget rendered nowhere (GLO-519). None left (or
+  // none saved) = automatic.
+  placement.targets = placement.targets.filter(function (t) {
+    try { return typeof t.selector == 'string' && !document.createDocumentFragment().querySelector(t.selector); } catch (e) { return false; }
+  });
+  const placementIsAutomatic = !placement.targets.length;
+  // Saved targets all invalid: the theme map was not put on the page, fetch it now.
+  if (boot.themeMapOnDemand && placementIsAutomatic) window.__globeCart.loadAsset(boot.assets.themePlacements).then(function () { if (!isRendered) tryRender(); }, function () {});
+
+  // Targets to render into now: a saved placement as-is (every target renders),
+  // the automatic default resolved on the live DOM per call (cart page and
+  // drawer differ, drawers arrive late) to at most ONE target.
+  const placementTheme = ((window.Shopify && window.Shopify.theme) || {}).schema_name || '';
+  const autoCandidatesByPage = {};
+  function currentAutoCandidates() {
+    const onCartPage = isCartPage();
+    const key = (onCartPage ? 'cart' : 'other') + (window.__globeThemePlacements ? '+theme' : '');
+    if (!autoCandidatesByPage[key]) autoCandidatesByPage[key] = autoPlacementCandidates(window.__globeThemePlacements, placementTheme, onCartPage);
+    return autoCandidatesByPage[key];
+  }
+  function getPlacementTargets() {
+    if (!placementIsAutomatic) return placement.targets;
+    const candidates = currentAutoCandidates();
+    for (let i = 0; i < candidates.length; i++) {
+      let el = null;
+      try { el = document.querySelector(candidates[i].selector); } catch (e) { el = null; }
+      if (el) return [candidates[i]];
+    }
+    return [];
+  }
+
+  // Load style settings from metafield (or use defaults)
+  let styles = {
+    layout: 'horizontal',
+    cardBgColor: '#ffffff',
+    cardBorderColor: '#e5e7eb',
+    selectedBorderColor: '#000000',
+    headingColor: '#111111',
+    cardTitleColor: '#111111',
+    textColor: '#6b7280',
+    iconColor: '#6b7280',
+    buttonBgColor: '#000000',
+    buttonTextColor: '#ffffff'
+  };
+  
+  if (boot.styles) {
+    try {
+      const stylesData = boot.styles;
+
+      if (stylesData && typeof stylesData === 'object') {
+        styles = Object.assign({}, styles, stylesData);
+      }
+    } catch (e) {
+
+    }
+  }
+
+  // Load advanced settings from metafield (or use defaults)
+  let advancedSettings = { subscriptionBehavior: 'default', styleIsolation: 'off' };
+
+  if (boot.advanced) {
+    try {
+      const advancedData = boot.advanced;
+      if (advancedData && typeof advancedData === 'object') {
+        advancedSettings = Object.assign({}, advancedSettings, advancedData);
+      }
+    } catch (e) {
+
+    }
+  }
+  
+  const config = {
+    apiBaseUrl: boot.apiBaseUrl,
+    assetBaseUrl: boot.assetBaseUrl,
+    blockId: blockId,
+    placementTargets: placement.targets, // saved list only — runtime reads go through getPlacementTargets()
+    placementAutomatic: placementIsAutomatic,
+    // Text settings from metafield (or defaults)
+    headingText: texts.headingText,
+    homeDeliveryText: texts.homeDeliveryText,
+    homeDeliverySubtext: texts.homeDeliverySubtext,
+    pickupPointsText: texts.pickupPointsText,
+    pickupPointsSubtext: texts.pickupPointsSubtext,
+    localPickupText: texts.localPickupText || 'Local pickup',
+    localPickupSubtext: texts.localPickupSubtext || '',
+    changeButtonText: texts.changeButtonText,
+    subscriptionDisabledText: texts.subscriptionDisabledText || "Some methods are not available because your cart contains a subscription.",
+    // Advanced behaviour settings
+    subscriptionBehavior: advancedSettings.subscriptionBehavior || 'default',
+    hideHome: advancedSettings.hideHomeDelivery === true, // GLO-916
+    // B2B / wholesale gate, resolved server-side in Liquid above (GLO-455).
+    hideForCustomer: boot.hideForCustomer === true,
+    hideForProductTags: advancedSettings.hideForProductTags || [],
+    hideForCartAtLoad: boot.hideForCartAtLoad === true,
+    productTagSeed: boot.productTagSeed || {},
+    localizationCountry: (boot.country || '').toUpperCase(),
+    // Style settings from metafield (no layout here - it's per-target now)
+    cardBgColor: styles.cardBgColor,
+    cardBorderColor: styles.cardBorderColor,
+    selectedBorderColor: styles.selectedBorderColor,
+    headingColor: styles.headingColor,
+    cardTitleColor: styles.cardTitleColor || styles.headingColor,
+    textColor: styles.textColor,
+    iconColor: styles.iconColor,
+    buttonBgColor: styles.buttonBgColor,
+    buttonTextColor: styles.buttonTextColor,
+    colors: {
+      primary: styles.selectedBorderColor,
+      secondary: styles.cardBorderColor,
+    },
+  };
+  
+  // Local pickup card (GLO-645). The prefill asset reads the flag to keep
+  // checkout on Store pickup; the card itself waits for cart-config below.
+  const localPickup = advancedSettings.localPickup || {};
+  window.globeLocalPickupConfig = { enabled: localPickup.enabled === true };
+
+  // window.checkoutPrefill, __globeCheckoutReplaceDelay and globeShippingRatesConfig are set
+  // inline by the block, so prefill and rates keep the merchant's settings even if this
+  // asset fails to load.
+  window.__globeCart.log('[Globe Prefill] Loaded checkoutPrefill:', JSON.stringify(window.checkoutPrefill));
+
+  // Read synchronously by the prefill module, which decides whether to own the checkout button
+  // before the deferred gate asset loads.
+  window.globeCheckoutGateConfig = {
+    enabled: boot.blockCheckout === true,
+    hideHome: config.hideHome,
+    message: texts.selectDeliveryText || 'Select a delivery option before continuing to checkout.',
+  };
+
+  // Set global configuration for the widget
+  window.globeCartPickupSelectorConfig = {
+    apiBaseUrl: config.apiBaseUrl,
+    assetBaseUrl: config.assetBaseUrl,
+    localizationCountry: boot.country || null,
+    locale: boot.locale,
+    marketCountries: boot.marketCountries.slice(),
+    colors: {
+      primary: config.selectedBorderColor,
+      secondary: config.cardBorderColor,
+    },
+    blockId: blockId,
+    // Internal flag set by support: "shadow" puts the map modal in a shadow root so host-page
+    // MutationObservers stop re-scanning on every marker change.
+    styleIsolation: advancedSettings.styleIsolation || 'off',
+  };
+
+  // Live placement detection: the admin opens the storefront with ?globe_detect=<token> (kept 30 min
+  // in sessionStorage); only then is the detector asset loaded.
+  (function () {
+    try {
+      var match = location.search.match(/[?&]globe_detect=([A-Za-z0-9_-]{6,64})/);
+      var token = match && match[1];
+      if (token) {
+        sessionStorage.setItem('globeDetectToken', token);
+        sessionStorage.setItem('globeDetectTs', String(Date.now()));
+      } else {
+        token = sessionStorage.getItem('globeDetectToken');
+        var ts = Number(sessionStorage.getItem('globeDetectTs') || 0);
+        if (!token || !ts || Date.now() - ts > 30 * 60 * 1000) return;
+      }
+      window.__globeDetect = {
+        token: token,
+        apiBaseUrl: config.apiBaseUrl,
+        strings: boot.detectStrings,
+        // The mock block the detector drops into a picked spot uses the
+        // shop's real widget texts and colors, so what the merchant sees
+        // during detection is what the widget will actually look like.
+        preview: {
+          heading: config.headingText,
+          home: config.homeDeliveryText,
+          homeSub: config.homeDeliverySubtext,
+          pickup: config.pickupPointsText,
+          pickupSub: config.pickupPointsSubtext,
+          colors: {
+            cardBg: config.cardBgColor,
+            cardBorder: config.cardBorderColor,
+            selectedBorder: config.selectedBorderColor,
+            heading: config.headingColor,
+            cardTitle: config.cardTitleColor,
+            text: config.textColor
+          }
+        }
+      };
+      // The theme map lets the detector rank this theme's proven spots first.
+      [boot.assets.themePlacements, boot.assets.selectorDetect].forEach(function (src) {
+        var s = document.createElement('script');
+        s.src = src;
+        s.async = false; // in order: the map before the detector
+        document.head.appendChild(s);
+      });
+    } catch (e) { /* sessionStorage unavailable — detection simply won't run */ }
+  })();
+
+  // Last known delivery state (sessionStorage + module var), applied on re-injection so a theme re-
+  // render never paints the default state.
+  const CART_STATE_CACHE_KEY = 'globeCartDeliveryState';
+  let cachedCartState = (function () {
+    try { return JSON.parse(sessionStorage.getItem(CART_STATE_CACHE_KEY)) || null; }
+    catch (e) { return null; }
+  })();
+  function setCachedCartState(state) {
+    cachedCartState = state;
+    try { sessionStorage.setItem(CART_STATE_CACHE_KEY, JSON.stringify(state)); }
+    catch (e) { /* sessionStorage unavailable (private mode) — module var still works */ }
+  }
+
+  // Delivery-method card disabling: a built-in rule (subscription behaviour) or a
+  // theme rule via window.GlobeCartWidget.addDisableRule(fn). A disabled card is
+  // dimmed, unselectable and explains itself on hover/tap; if it was the chosen
+  // method, the selection is cleared.
+  window.GlobeCartWidget = window.GlobeCartWidget || {};
+  window.GlobeCartWidget._rules = window.GlobeCartWidget._rules || [];
+
+  let globeLastKnownCart = null;
+  let globeClearingSelection = false;
+
+  // Returns a map of { method: message } describing which cards must be disabled.
+  function computeDisabledMethods(cart) {
+    // Hidden home card (GLO-916): disabled too, so a saved home choice clears.
+    const disabled = config.hideHome ? { home: '' } : {};
+
+    // Built-in rule: "Subscription orders" behaviour.
+    const items = (cart && Array.isArray(cart.items)) ? cart.items : [];
+    const hasSubscription = items.some(function (item) {
+      return item && (item.selling_plan_allocation || item.selling_plan);
+    });
+    if (hasSubscription) {
+      if (config.subscriptionBehavior === 'disableHome') {
+        disabled.home = config.subscriptionDisabledText;
+      } else if (config.subscriptionBehavior === 'disablePickup') {
+        disabled.pickup = config.subscriptionDisabledText;
+      }
+    }
+
+    // Custom rules (e.g. the country-based home-delivery block added in theme.liquid).
+    // Each rule receives { cart, country } and returns null, a { method, message }
+    // object, or an array of them.
+    const ctx = { cart: cart, country: config.localizationCountry || '' };
+    (window.GlobeCartWidget._rules || []).forEach(function (fn) {
+      let result;
+      try { result = fn(ctx); } catch (e) { return; }
+      const rules = Array.isArray(result) ? result : (result ? [result] : []);
+      rules.forEach(function (rule) {
+        if (rule && rule.method && disabled[rule.method] === undefined) {
+          disabled[rule.method] = rule.message || '';
+        }
+      });
+    });
+
+    return disabled;
+  }
+
+  // Clears the saved delivery selection from the cart ("nothing chosen").
+  function clearCartSelection(method) {
+    if (globeClearingSelection) return;
+    globeClearingSelection = true;
+    const attributes = { globe_DeliveryMethod: '' };
+    if (method === 'pickup') {
+      attributes.globe_PickupPointId = '';
+      attributes.globe_PickupPointName = '';
+      attributes.globe_PickupPointAddress = '';
+      attributes.globe_PickupPointData = '';
+    }
+    fetch('/cart/update.js', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ attributes })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (cart) {
+        globeLastKnownCart = cart;
+        window.__globeCart.seedCart(cart);
+        setCachedCartState({ deliveryMethod: null, pickupPointName: null, pickupPointAddress: null });
+      })
+      .catch(function () {})
+      .then(function () { globeClearingSelection = false; });
+  }
+
+  function setCardDisabled(card) {
+    card.dataset.globeDisabled = 'true';
+    // pointer-events:none removes the theme's :hover state (e.g. green border)
+    // and blocks any click — a universal "disabled" treatment for light & dark.
+    card.style.pointerEvents = 'none';
+    card.style.opacity = '0.5';
+    card.style.cursor = 'not-allowed';
+    card.style.boxShadow = 'none';
+
+    // Deselect ONLY if this disabled card is the one currently selected.
+    const radio = card.querySelector('input[type="radio"]');
+    if (radio && radio.checked) {
+      radio.checked = false;
+      clearCartSelection(card.dataset.deliveryMethod);
+    }
+  }
+
+  function setCardEnabled(card) {
+    if (card.dataset.globeDisabled !== 'true') return;
+    card.dataset.globeDisabled = 'false';
+    card.style.pointerEvents = '';
+    card.style.opacity = '';
+    card.style.cursor = 'pointer';
+    const radio = card.querySelector('input[type="radio"]');
+    card.style.borderColor = (radio && radio.checked) ? config.selectedBorderColor : config.cardBorderColor;
+  }
+
+  // Renders a single message under each delivery-selector block describing why
+  // some methods are unavailable. Hidden when nothing is disabled.
+  function renderBlockMessages(disabledMap) {
+    const messages = [];
+    Object.keys(disabledMap).forEach(function (method) {
+      const m = disabledMap[method];
+      if (m && messages.indexOf(m) === -1) messages.push(m);
+    });
+    const text = messages.join(' ');
+
+    document.querySelectorAll('.globe-delivery-method-selector').forEach(function (block) {
+      let note = block.querySelector('.globe-delivery-disabled-note');
+      if (!text) {
+        if (note) note.style.display = 'none';
+        return;
+      }
+      if (!note) {
+        note = document.createElement('div');
+        note.className = 'globe-delivery-disabled-note';
+        note.style.cssText = [
+          'margin-top:10px', 'font-size:13px', 'line-height:1.4',
+          'color:' + (config.textColor || '#6b7280'), 'text-align:left'
+        ].join(';');
+        block.appendChild(note);
+      }
+      note.textContent = text;
+      note.style.display = 'block';
+    });
+  }
+
+  // Applies / clears the disabled state across every rendered card.
+  function applyDisabledStates(cart) {
+    if (cart) globeLastKnownCart = cart;
+    const useCart = cart || globeLastKnownCart;
+    if (!useCart) {
+      window.__globeCart.fetchCart()
+        .then(function (c) { applyDisabledStates(c); })
+        .catch(function () {});
+      return;
+    }
+    const disabledMap = computeDisabledMethods(useCart);
+    const cards = document.querySelectorAll('.globe-delivery-option');
+    cards.forEach(function (card) {
+      const method = card.dataset.deliveryMethod;
+      if (disabledMap[method] !== undefined) {
+        setCardDisabled(card);
+      } else {
+        setCardEnabled(card);
+      }
+    });
+    renderBlockMessages(disabledMap);
+  }
+
+  // Public API for theme-level custom rules.
+  window.GlobeCartWidget.addDisableRule = function (fn) {
+    if (typeof fn !== 'function') return;
+    window.GlobeCartWidget._rules.push(fn);
+    applyDisabledStates();
+  };
+  window.GlobeCartWidget.refresh = function () { applyDisabledStates(); };
+  // Flush any rules queued before this script loaded (the block's inline part already moved the
+  // ones queued before it into _rules).
+  if (Array.isArray(window.GlobeCartWidget._deferred)) {
+    window.GlobeCartWidget._deferred.forEach(function (fn) {
+      try { window.GlobeCartWidget.addDisableRule(fn); } catch (e) {}
+    });
+    window.GlobeCartWidget._deferred = [];
+  }
+
+  // Render the delivery method selector
+  function renderDeliverySelector() {
+    const targets = getPlacementTargets();
+
+    let renderedCount = 0;
+    
+    targets.forEach((targetConfig, index) => {
+      const selector = targetConfig.selector;
+      const position = targetConfig.position || 'top';
+      const targetElement = document.querySelector(selector);
+      
+      if (!targetElement) {
+
+        if (index === targets.length - 1 && renderedCount === 0) {
+          // Only show available elements if no targets were found at all
+
+        }
+        return;
+      }
+
+      // Create unique container ID for this render location
+      const containerIdSuffix = targets.length > 1 ? `-${index}` : '';
+      const layout = targetConfig.layout || 'horizontal';
+      const customCss = targetConfig.customCss || '';
+      const customJs = targetConfig.customJs || '';
+      const spacing = targetConfig.spacing || '';
+      const rendered = renderInTarget(targetElement, selector, position, layout, customCss, containerIdSuffix, customJs, spacing);
+      if (rendered) {
+        renderedCount++;
+      }
+    });
+    
+    if (renderedCount > 0) {
+
+    } else {
+
+    }
+    
+    return renderedCount > 0;
+  }
+  
+  // Containers we have built, kept so a theme that rips one out of the DOM can
+  // have the same node handed back instead of a fresh, empty one.
+  const detachedContainers = new Map();
+  const containerCartSync = new Map(); // container id → its loadCartState
+
+  // Render the selector in a specific target element
+  function renderInTarget(targetElement, selector, insertPosition, layout, customCss, containerIdSuffix = '', customJs = '', spacing = '') {
+
+    // Check if target is inside a dialog
+    const parentDialog = targetElement.closest('dialog');
+    if (parentDialog) {
+
+      if (!parentDialog.open) {
+
+        // Don't create observer here - it's handled globally below
+        return false; // Wait for dialog to open
+      } else {
+
+      }
+    }
+
+    // Check if already injected
+    const containerId = `globe-delivery-selector-container-${blockId}${containerIdSuffix}`;
+    const existingContainer = targetElement.querySelector(`#${containerId}`);
+    if (existingContainer) {
+
+      return true; // Already rendered
+    }
+
+    // Themes re-render the cart section (liquid-ajax-cart, Dawn) and take our
+    // container with it. Rebuilding flickers, so put the built node back.
+    const detached = detachedContainers.get(containerId);
+    if (detached && detached.childElementCount > 0 && !detached.isConnected) {
+      if (insertPosition === 'top') {
+        targetElement.insertBefore(detached, targetElement.firstChild);
+      } else {
+        targetElement.appendChild(detached);
+      }
+      // Its prices and state are from the cart before the change, and Dawn
+      // fires no cart event to correct them. A cart:updated fired while the
+      // node was out dropped its listener, so the card ignored every point
+      // picked until a reload (GLO-721).
+      renderCardPrices();
+      const cartSync = containerCartSync.get(containerId);
+      if (cartSync) {
+        window.addEventListener('cart:updated', cartSync);
+        cartSync();
+      } else {
+        window.__globeCart.fetchCart().then(renderSelectedPointPrice).catch(function () {});
+      }
+      return true;
+    }
+    
+    // Create our container div
+    const containerDiv = document.createElement('div');
+    containerDiv.id = containerId;
+    containerDiv.className = 'globe-delivery-selector-container';
+    containerDiv.style.cssText = 'width: 100%; display: block;'; // Ensure visibility
+
+    // Auto-spacing set by placement detection (target.spacing): separate the
+    // widget from tightly-packed container content. A merchant margin in
+    // customCss always wins — skip the inline style so it can't override it.
+    if ((spacing === 'top' || spacing === 'bottom') && !/margin/i.test(customCss)) {
+      containerDiv.style[spacing === 'top' ? 'marginTop' : 'marginBottom'] = '16px';
+    }
+    
+    // Inject per-target custom CSS if provided
+    if (customCss && customCss.trim() !== '') {
+      const styleId = `globe-css-${containerId}`;
+      let styleTag = document.getElementById(styleId);
+      if (!styleTag) {
+        styleTag = document.createElement('style');
+        styleTag.id = styleId;
+        // Wrap CSS rules with the container ID selector
+        const wrappedCss = customCss.includes('{') 
+          ? customCss // Already has selectors, use as-is
+          : `#${containerId} .globe-delivery-selector-container { ${customCss} }`; // Plain properties
+        styleTag.textContent = `/* Custom CSS for ${selector} */\n${wrappedCss}`;
+        document.head.appendChild(styleTag);
+
+      }
+    }
+
+    detachedContainers.set(containerId, containerDiv);
+
+    // Inject at top or bottom of target element
+    if (insertPosition === 'top') {
+      targetElement.insertBefore(containerDiv, targetElement.firstChild);
+
+    } else { 
+      targetElement.appendChild(containerDiv);
+
+    }
+
+    // Three cards side by side leave ~100px each on a phone and wrap the
+    // titles into a column of single words, so they stack there (GLO-645).
+    if (layout !== 'vertical' && showPickupCard && showLocalCard && !config.hideHome &&
+        targetElement.clientWidth > 0 && targetElement.clientWidth < 480) {
+      layout = 'vertical';
+    }
+
+    // Render the delivery selector into our container
+    const selectorId = `${blockId}${containerIdSuffix}`;
+    if (pricesEnabled) ensurePriceSkeletonStyle();
+    containerDiv.innerHTML = `
+      <div id="globe-delivery-method-selector-${selectorId}" class="globe-delivery-method-selector">
+        ${config.headingText ? `
+          <div style="font-weight: 700; font-size: 16px; color: ${config.headingColor}; margin-bottom: 6px;">
+            ${config.headingText}
+          </div>
+        ` : ''}
+        
+        ${config.subheadingText ? `
+          <div style="display: none; font-size: 15px; color: ${config.textColor}; margin-bottom: 10px; opacity: 0.8;">
+            ${config.subheadingText}
+          </div>
+        ` : ''}
+        
+        <div style="display: flex; flex-direction: ${layout === 'vertical' ? 'column' : 'row'}; gap: 16px; margin-bottom: 0px;">
+          <!-- Home Delivery Card -->
+          <label 
+            class="globe-delivery-option" 
+            data-delivery-method="home"
+            style="
+              flex: ${layout === 'vertical' ? 'none' : '1'};
+              width: ${layout === 'vertical' ? '100%' : 'auto'};
+              max-width: ${layout === 'vertical' ? 'none' : '340px'};
+              min-height: 80px;
+              display: flex;
+              flex-direction: column;
+              align-items: center;
+              justify-content: center;
+              padding: 12px 16px;
+              border: 2px solid ${config.cardBorderColor};
+              border-radius: 12px;
+              cursor: pointer;
+              transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+              background: ${config.cardBgColor};
+              position: relative;
+              ${config.hideHome ? 'display: none;' : ''}
+            "
+          >
+            <input 
+              type="radio" 
+              name="globe-delivery-method-${selectorId}" 
+              value="home" 
+              id="globe-delivery-home-${selectorId}"
+              style="position: absolute; opacity: 0; pointer-events: none;"
+            />
+            
+            <div style="display: flex; flex-direction: column; align-items: center; text-align: center;">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${config.iconColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom: 10px;">
+                <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+                <polyline points="9 22 9 12 15 12 15 22"></polyline>
+              </svg>
+              <div style="font-weight: 400; font-size: 15px; color: ${config.cardTitleColor};">
+                ${config.homeDeliveryText}
+              </div>
+              ${config.homeDeliverySubtext ? `
+                <div style="font-size: 13px; color: ${config.textColor}; margin-top: 4px; opacity: 0.8;">
+                  ${config.homeDeliverySubtext}
+                </div>
+              ` : ''}
+              ${priceSlotHtml('globe-price-home-' + selectorId, config.cardTitleColor)}
+            </div>
+          </label>
+  
+          ${showPickupCard ? `
+          <!-- Pickup Points Card -->
+          <div
+            class="globe-delivery-option"
+            data-delivery-method="pickup"
+            id="globe-pickup-card-${selectorId}"
+            style="
+              flex: ${layout === 'vertical' ? 'none' : '1'};
+              width: ${layout === 'vertical' ? '100%' : 'auto'};
+              max-width: ${layout === 'vertical' ? 'none' : '340px'};
+              min-height: 80px;
+              display: flex;
+              flex-direction: column;
+              align-items: center;
+              justify-content: center;
+              padding: 12px 16px;
+              border: 2px solid ${config.cardBorderColor};
+              border-radius: 12px;
+              cursor: pointer;
+              transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+              background: ${config.cardBgColor};
+              position: relative;
+            "
+          >
+            <input 
+              type="radio" 
+              name="globe-delivery-method-${selectorId}" 
+              value="pickup" 
+              id="globe-delivery-pickup-${selectorId}"
+              style="position: absolute; opacity: 0; pointer-events: none;"
+            />
+            
+            <div style="width: 100%;" id="globe-pickup-content-${selectorId}">
+              <!-- Default content (no point selected) -->
+              <div id="globe-pickup-default-${selectorId}" style="display: flex; flex-direction: column; align-items: center; text-align: center;">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${config.iconColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom: 10px;">
+                  <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path>
+                  <circle cx="12" cy="10" r="3"></circle>
+                </svg>
+                <div style="font-weight: 400; font-size: 15px; color: ${config.cardTitleColor};">
+                  ${config.pickupPointsText}
+                </div>
+                ${config.pickupPointsSubtext ? `
+                  <div style="font-size: 13px; color: ${config.textColor}; margin-top: 4px; opacity: 0.8;">
+                    ${config.pickupPointsSubtext}
+                  </div>
+                ` : ''}
+                ${priceSlotHtml('globe-price-pickup-' + selectorId, config.cardTitleColor)}
+              </div>
+              
+              <!-- Selected point content -->
+              <div id="globe-pickup-selected-${selectorId}" style="display: none; flex-direction: column; align-items: center; text-align: center;">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${config.iconColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom: 10px;">
+                  <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path>
+                  <circle cx="12" cy="10" r="3"></circle>
+                </svg>
+                <div style="margin-bottom: 10px;">
+                  <div style="font-weight: 400; font-size: 15px; color: ${config.cardTitleColor}; margin-bottom: 4px;">
+                    <span id="globe-point-name-${selectorId}">-</span>
+                  </div>
+                  <div style="font-size: 13px; color: ${config.textColor}; line-height: 1.5;">
+                    <span id="globe-point-address-${selectorId}">-</span>
+                  </div>
+                  <div id="globe-point-carrier-${selectorId}" style="display: none; align-items: center; justify-content: center; gap: 6px; margin-top: 4px; font-size: 13px; line-height: 18px; color: ${config.cardTitleColor};"></div>
+                  ${priceSlotHtml('globe-price-pickup-sel-' + selectorId, config.cardTitleColor)}
+                </div>
+                <button 
+                  type="button"
+                  id="globe-change-point-btn-${selectorId}"
+                  onclick="event.stopPropagation(); window.globeCartPickupSelector && window.globeCartPickupSelector.open();"
+                  style="
+                    padding: 6px 14px;
+                    background: ${config.buttonBgColor};
+                    border: 1px solid ${config.buttonBgColor};
+                    border-radius: 6px;
+                    color: ${config.buttonTextColor};
+                    font-size: 12px;
+                    font-weight: 400;
+                    cursor: pointer;
+                    transition: opacity 0.2s ease;
+                  "
+                  onmouseover="this.style.opacity='0.85';"
+                  onmouseout="this.style.opacity='1';"
+                >
+                  ${config.changeButtonText}
+                </button>
+              </div>
+            </div>
+          </div>
+          ` : ''}
+          ${showLocalCard ? localCardHtml(selectorId, layout) : ''}
+        </div>
+      </div>
+    `;
+
+    // Verify it's still in DOM after setting innerHTML
+    if (!document.contains(containerDiv)) {
+      console.error('[Globe Delivery Selector] ❌ Container no longer in DOM after setting HTML!');
+      return false;
+    }
+
+    // Initialize this specific render
+    initializeSelector(selectorId);
+    renderCardPrices();
+
+    // The location's custom JS runs once, after the widget and its listeners exist; guarded by
+    // containerId so a re-injected widget never stacks listeners.
+    if (customJs && customJs.trim() !== '') {
+      window.__globeExecutedCustomJs = window.__globeExecutedCustomJs || {};
+      const jsKey = `globe-js-${containerId}`;
+      if (!window.__globeExecutedCustomJs[jsKey]) {
+        window.__globeExecutedCustomJs[jsKey] = true;
+        try {
+          // eslint-disable-next-line no-new-func
+          new Function(customJs).call(window);
+        } catch (jsErr) {
+          console.error('[Globe Delivery Selector] Error executing custom JS:', jsErr);
+        }
+      }
+    }
+
+    return true; // Successfully rendered
+  }
+  
+  // Initialize the selector behavior for a specific render
+  function initializeSelector(selectorId = blockId) {
+    const homeRadio = document.getElementById(`globe-delivery-home-${selectorId}`);
+    const pickupRadio = document.getElementById(`globe-delivery-pickup-${selectorId}`);
+    const localRadio = document.getElementById(`globe-delivery-local-${selectorId}`);
+
+    // The pickup card is missing where only local pickup is offered, the local
+    // card wherever the merchant doesn't offer it (GLO-645).
+    if (!homeRadio || (!pickupRadio && !localRadio)) return;
+    const radios = { home: homeRadio, pickup: pickupRadio, local: localRadio };
+
+    // Checks the one radio for `method` (null: none) and outlines its card.
+    function markChosen(method) {
+      Object.keys(radios).forEach(function (m) {
+        if (radios[m]) radios[m].checked = m === method;
+      });
+      updateStyles(method);
+    }
+    
+    // Flag to prevent loadCartState from overriding manual changes
+    let isManualChange = false;
+
+    // Delivery method last read from the cart itself (undefined until the
+    // first read). The cards are painted from the session cache before
+    // /cart.js answers, so for a moment they can show a choice the cart does
+    // not hold; see the home card click handler below.
+    let cartDeliveryMethod;
+
+    // Style update function
+    function updateStyles(selectedMethod) {
+      const options = document.querySelectorAll('.globe-delivery-option');
+      options.forEach(option => {
+        const method = option.dataset.deliveryMethod;
+        if (method === selectedMethod) {
+          option.style.borderColor = config.selectedBorderColor;
+          option.style.boxShadow = '0 2px 8px rgba(0, 0, 0, 0.08)';
+        } else {
+          option.style.borderColor = config.cardBorderColor;
+          option.style.boxShadow = 'none';
+        }
+      });
+    }
+    
+    // Update delivery method in cart. Returns a promise resolving with the
+    // updated cart JSON so callers can update UI without refetching /cart.js.
+    function updateDeliveryMethod(method) {
+      const attributes = { globe_DeliveryMethod: method };
+
+      if (method === 'home' || method === 'local') {
+        // Clear pickup point data when switching to home delivery or local pickup
+        attributes.globe_PickupPointId = '';
+        attributes.globe_PickupPointName = '';
+        attributes.globe_PickupPointAddress = '';
+        attributes.globe_PickupPointData = '';
+
+      }
+
+      // GLO-645: the checkout button waits for this write before it reads the cart.
+      const write = fetch('/cart/update.js', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ attributes })
+      })
+      .then(r => {
+        if (!r.ok) {
+          throw new Error(`Cart update failed with status: ${r.status}`);
+        }
+        return r.json();
+      })
+      .then(cart => {
+        // The response IS the fresh cart — seed the shared cache so every
+        // listener reacting to the events below reuses it instead of
+        // firing its own GET /cart.js.
+        window.__globeCart.seedCart(cart);
+
+        // Dispatch multiple cart events that different Shopify themes listen for
+        const events = ['cart:updated', 'cart:refresh', 'cart:change', 'cart.change'];
+        events.forEach(eventName => {
+          // Dispatch on window
+          if (typeof window.dispatchEvent !== 'undefined') {
+            window.dispatchEvent(new CustomEvent(eventName, { detail: { cart } }));
+          }
+          // Also dispatch on document.documentElement for themes that listen there
+          if (typeof document.documentElement.dispatchEvent !== 'undefined') {
+            document.documentElement.dispatchEvent(new CustomEvent(eventName, { detail: { cart } }));
+          }
+        });
+
+        // Trigger Shopify theme sections refresh if available
+        if (typeof Shopify !== 'undefined' && Shopify.theme && typeof Shopify.theme.cart !== 'undefined') {
+          if (typeof Shopify.theme.cart.refresh === 'function') {
+            Shopify.theme.cart.refresh();
+          }
+        }
+
+        return cart;
+      })
+      .catch(err => {
+        console.error('[Globe Delivery Selector] ❌ Error updating cart:', err);
+        return null;
+      });
+      window.__globeCart.pendingDeliveryWrite = write;
+      return write;
+    }
+    
+    // Carrier of the selected point. `point` is what says which carrier it is
+    // (carrierRefOf); the config is already loaded when the card renders, so
+    // the line is in place before the first paint.
+    function renderPointCarrier(point) {
+      const slot = document.getElementById(`globe-point-carrier-${selectorId}`);
+      if (!slot) return;
+      getShopConfig().then(shopConfig => {
+        const label = pointCarrierLabel(point, shopConfig);
+        const key = label ? label.name + '|' + label.icon : '';
+        if (slot.dataset.globeCarrier === key) return; // no logo flicker on cart events
+        slot.dataset.globeCarrier = key;
+        slot.textContent = '';
+        slot.style.display = label ? 'flex' : 'none';
+        if (!label) return;
+        if (/^https:\/\//i.test(label.icon)) {
+          const logo = document.createElement('img');
+          logo.alt = '';
+          logo.width = 18;
+          logo.height = 18;
+          logo.style.cssText = 'width: 18px; height: 18px; flex-shrink: 0; margin: 0; border-radius: 50%; object-fit: cover;';
+          logo.onerror = () => logo.remove();
+          logo.src = label.icon;
+          slot.appendChild(logo);
+        }
+        const name = document.createElement('span');
+        name.textContent = label.name;
+        slot.appendChild(name);
+      });
+    }
+
+    // Show/hide pickup point UI. The session cache knows the point's name but not
+    // which point it is, so it must not price it: that empty answer landed after
+    // the cart's own and wiped the price on every reload (GLO-981).
+    function updatePickupPointUI(cart, fromCache, cachedCarrier) {
+      const pickupPointName = cart.attributes?.globe_PickupPointName;
+      const pickupPointAddress = cart.attributes?.globe_PickupPointAddress;
+      
+      const defaultContent = document.getElementById(`globe-pickup-default-${selectorId}`);
+      const selectedContent = document.getElementById(`globe-pickup-selected-${selectorId}`);
+      const nameSpan = document.getElementById(`globe-point-name-${selectorId}`);
+      const addressSpan = document.getElementById(`globe-point-address-${selectorId}`);
+      
+      if (pickupPointName && defaultContent && selectedContent) {
+        // Show selected point
+        defaultContent.style.display = 'none';
+        selectedContent.style.display = 'flex'; // Changed to flex for proper centering
+        if (nameSpan) nameSpan.textContent = pickupPointName;
+        if (addressSpan) addressSpan.textContent = pickupPointAddress || '';
+        renderPointCarrier(cachedCarrier || carrierRefOf(cart));
+        if (!fromCache) renderSelectedPointPrice(cart);
+      } else if (defaultContent && selectedContent) {
+        // Show default content
+        defaultContent.style.display = 'flex';
+        selectedContent.style.display = 'none';
+      }
+    }
+    
+    // Load current cart state. Accepts an optional cart object (or a cart
+    // event whose detail carries one) so callers that already have fresh
+    // cart JSON skip the network round-trip entirely.
+    function loadCartState(arg) {
+      // Self-cleanup: when the theme re-renders the cart section our radios
+      // are replaced and this instance's listener would otherwise keep
+      // firing (and fetching) forever, stacking up with each re-injection.
+      if (!homeRadio.isConnected) {
+        window.removeEventListener('cart:updated', loadCartState);
+        return;
+      }
+
+      // Don't override manual changes immediately
+      if (isManualChange) {
+
+        return;
+      }
+
+      const directCart = (arg && Array.isArray(arg.items)) ? arg
+        : (arg && arg.detail && arg.detail.cart) || null;
+
+      (directCart ? Promise.resolve(directCart) : window.__globeCart.fetchCart())
+        .then(cart => {
+          const deliveryMethod = cart.attributes?.globe_DeliveryMethod;
+          
+          // Pickup counts as chosen only with a point, like the checkout gate.
+          const pointSaved = !!cart.attributes?.globe_PickupPointId;
+          if (deliveryMethod === 'pickup' && pointSaved && pickupRadio) {
+            markChosen('pickup');
+          } else if (deliveryMethod === 'home') {
+            markChosen('home');
+          } else if (deliveryMethod === 'local' && localRadio) {
+            markChosen('local');
+          } else if (deliveryMethod === 'local') {
+            // Local pickup saved, but this storefront's country doesn't offer
+            // it (the buyer switched market or language). Drop it, or checkout
+            // would still open on Store pickup with no store to pick.
+            markChosen(null);
+            updateDeliveryMethod('');
+          } else if (cart.attributes) {
+            // Nothing chosen in the cart → nothing drawn as chosen, even if the session cache
+            // remembers a choice (new cart after an order). A partial theme cart has no attributes
+            // and is left alone.
+            markChosen(null);
+          }
+          if (cart.attributes) cartDeliveryMethod = deliveryMethod || '';
+
+          updatePickupPointUI(cart);
+
+          // Re-evaluate disabled cards against the authoritative cart state
+          // (runs after radios are restored so an already-selected-but-now-disabled
+          // method gets deselected correctly).
+          applyDisabledStates(cart);
+
+          // Persist for synchronous re-injection (prevents flash on tab refocus)
+          setCachedCartState({
+            deliveryMethod: deliveryMethod || null,
+            pickupPointName: cart.attributes?.globe_PickupPointName || null,
+            pickupPointAddress: cart.attributes?.globe_PickupPointAddress || null,
+            pickupPointCarrier: carrierRefOf(cart),
+          });
+        })
+        .catch(err => {
+          console.error('[Globe Delivery Selector] Error loading cart:', err);
+          // No cart, no price pass: don't leave the cached point with a skeleton.
+          const slot = document.getElementById(`globe-price-pickup-sel-${selectorId}`);
+          if (slot && !slot.dataset.globeResolved) settlePriceSlot(slot, '');
+        });
+    }
+    
+    // Saves home delivery or local pickup to the cart.
+    function selectMethod(method) {
+      // Set flag to prevent loadCartState from overriding this change
+      isManualChange = true;
+
+      updateStyles(method);
+
+      // Failsafe: Reset flag after 2 seconds no matter what
+      setTimeout(() => {
+        if (isManualChange) {
+
+          isManualChange = false;
+        }
+      }, 2000);
+
+      // updateDeliveryMethod() resolves with the updated cart and has dispatched the cart events
+      // already.
+      updateDeliveryMethod(method).then(cart => {
+        isManualChange = false;
+        // On failure (cart === null) fall back to a fresh fetch so the
+        // radio re-syncs with the server state instead of lying.
+        if (cart) loadCartState(cart);
+        else loadCartState();
+      });
+    }
+
+    // Event listeners
+    homeRadio.addEventListener('change', function(e) {
+      // Keep the change event out of the theme's cart form handler, which would read "home" as a
+      // quantity (POST /cart/change 400).
+      e.stopPropagation();
+      if (this.checked) selectMethod('home');
+    });
+
+    if (localRadio) {
+      localRadio.addEventListener('change', function(e) {
+        // Same reason as the home radio: keep the change away from the theme.
+        e.stopPropagation();
+        if (this.checked) selectMethod('local');
+      });
+    }
+
+    if (pickupRadio) pickupRadio.addEventListener('change', function(e) {
+      // See homeRadio handler: keep our change event from reaching the theme's
+      // cart handler, which would treat the radio value as a line quantity.
+      e.stopPropagation();
+      if (this.checked) {
+        // Only update styles - don't save to cart
+        // DeliveryMethod: 'pickup' is already saved when user selects a point in the widget
+        updateStyles('pickup');
+        // Update UI based on current state
+        window.__globeCart.fetchCart()
+          .then(cart => updatePickupPointUI(cart))
+          .catch(err => console.error('[Globe Delivery Selector] Error:', err));
+      }
+    });
+
+    // Belt-and-suspenders: a few themes listen for `input` (not just `change`)
+    // on cart inputs. Stop those from escaping our widget as well, so neither
+    // event reaches the theme's cart/quantity handler.
+    [homeRadio, pickupRadio, localRadio].filter(Boolean).forEach(function(radio) {
+      radio.addEventListener('input', function(e) { e.stopPropagation(); });
+    });
+
+    // Make the entire pickup card clickable
+    const pickupCard = document.getElementById(`globe-pickup-card-${selectorId}`);
+    if (pickupCard) {
+      pickupCard.addEventListener('click', function(e) {
+        // Don't trigger if clicking the radio button itself or the change button
+        if (e.target.id === `globe-delivery-pickup-${blockId}` || 
+            e.target.id === `globe-change-point-btn-${blockId}` ||
+            e.target.closest(`#globe-change-point-btn-${blockId}`)) {
+          return;
+        }
+        
+        // Only open the map; picking a point sets pickup (cart:updated → loadCartState). A
+        // home/local choice is dropped on open (GLO-906).
+        if (cartDeliveryMethod === 'home' || cartDeliveryMethod === 'local') {
+          cartDeliveryMethod = '';
+          markChosen(null);
+          updateDeliveryMethod('');
+        }
+        if (window.globeCartPickupSelector) {
+          window.globeCartPickupSelector.open();
+        }
+      });
+    }
+    
+    // Disabled-state guard: block selection on a disabled card.
+    const homeCard = homeRadio.closest('.globe-delivery-option');
+    const localCard = localRadio && localRadio.closest('.globe-delivery-option');
+    [homeCard, pickupCard, localCard].filter(Boolean).forEach(function (card) {
+      card.addEventListener('click', function (e) {
+        if (card.dataset.globeDisabled === 'true') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      }, true);
+    });
+
+    // A click on an already-checked radio fires no change, so save a cache-drawn home choice here.
+    // `checked` is the pre-click state; the forwarded input click is skipped.
+    [['home', homeCard, homeRadio], ['local', localCard, localRadio]].forEach(function (entry) {
+      const method = entry[0], card = entry[1], radio = entry[2];
+      if (!card) return;
+      card.addEventListener('click', function (e) {
+        if (e.target && e.target.tagName === 'INPUT') return;
+        if (radio.checked && cartDeliveryMethod !== method) selectMethod(method);
+      });
+    });
+
+    // Notify merchant custom JS when a delivery card is clicked. Runs in the
+    // bubble phase, so the capture-phase disabled guard above already
+    // short-circuits clicks on disabled cards (they never reach here).
+    [homeCard, pickupCard, localCard].filter(Boolean).forEach(function (card) {
+      card.addEventListener('click', function (e) {
+        // The home card is a <label>: skip the browser's forwarded click on the hidden radio so the
+        // event fires once.
+        if (e.target && e.target.tagName === 'INPUT') return;
+        const detail = {
+          method: card.dataset.deliveryMethod, // 'home' | 'pickup' | 'local'
+          blockId: blockId,
+          selectorId: selectorId,
+          target: card,
+        };
+        window.dispatchEvent(new CustomEvent('globe:delivery-card-clicked', { detail: detail }));
+        document.dispatchEvent(new CustomEvent('globe:delivery-card-clicked', { detail: detail }));
+      });
+    });
+
+    // Listen for cart updates (when point is selected)
+    window.addEventListener('cart:updated', loadCartState);
+    containerCartSync.set(`globe-delivery-selector-container-${selectorId}`, loadCartState);
+
+    // Apply the cached delivery state synchronously (same frame, before paint)
+    // so a re-injected widget never flashes its default state before the async
+    // loadCartState() below resolves. loadCartState() still runs to reconcile
+    // against the source of truth (/cart.js).
+    if (cachedCartState) {
+      // Same rule as loadCartState below: a pickup card is only drawn as
+      // chosen once there is a point to name under it.
+      if (cachedCartState.deliveryMethod === 'pickup' && cachedCartState.pickupPointName && pickupRadio) {
+        markChosen('pickup');
+      } else if (cachedCartState.deliveryMethod === 'home') {
+        markChosen('home');
+      } else if (cachedCartState.deliveryMethod === 'local' && localRadio) {
+        markChosen('local');
+      }
+      updatePickupPointUI({
+        attributes: {
+          globe_PickupPointName: cachedCartState.pickupPointName,
+          globe_PickupPointAddress: cachedCartState.pickupPointAddress,
+        },
+      }, true, cachedCartState.pickupPointCarrier);
+    }
+
+    // Initial load
+    loadCartState();
+  }
+  
+  // Fills the price slot on every rendered delivery card. Called after each
+  // render and whenever the cart changes, since rates depend on the contents.
+  // Slots stay hidden when prices are off or unresolvable, so nothing shifts.
+  function renderCardPrices() {
+    if (!window.__globeRates || !window.__globeRates.enabled) return;
+    window.__globeRates.labelsForCards().then(function (labels) {
+      [['home', labels.home], ['pickup', labels.pickup]].forEach(function (entry) {
+        document
+          .querySelectorAll(
+            '[id^="globe-price-' + entry[0] + '-"]:not([id^="globe-price-pickup-sel-"])',
+          )
+          .forEach(function (slot) {
+            settlePriceSlot(slot, entry[1]);
+          });
+      });
+    });
+  }
+
+  // Prices arrive a moment after the cards render, and revealing them then used
+  // to grow each card and shove the page down. The slot is laid out from the
+  // start with a skeleton of the same height, so the price fades into space
+  // that was already reserved.
+  const PRICE_SKELETON_STYLE_ID = 'globe-price-skeleton-style';
+  function ensurePriceSkeletonStyle() {
+    if (document.getElementById(PRICE_SKELETON_STYLE_ID)) return;
+    const tag = document.createElement('style');
+    tag.id = PRICE_SKELETON_STYLE_ID;
+    tag.textContent = [
+      '.globe-price-skeleton{display:inline-block;width:64px;height:12px;border-radius:4px;',
+      'vertical-align:middle;background:#e5e7eb;background-image:linear-gradient(90deg,',
+      'rgba(255,255,255,0) 0%,rgba(255,255,255,.65) 50%,rgba(255,255,255,0) 100%);',
+      'background-size:180px 100%;background-repeat:no-repeat;',
+      'animation:globe-price-shimmer 1.2s ease-in-out infinite}',
+      '@keyframes globe-price-shimmer{0%{background-position:-90px 0}',
+      '100%{background-position:calc(100% + 90px) 0}}',
+      // Respect a reduced-motion preference: the reserved space is what
+      // matters, the shimmer is decoration.
+      '@media (prefers-reduced-motion: reduce){.globe-price-skeleton{animation:none}}'
+    ].join('');
+    document.head.appendChild(tag);
+  }
+
+  // Read from the config the block sets inline, not from window.__globeRates:
+  // that asset loads only once a target exists (GLO-642) and may still be
+  // missing when the cards render, which is exactly when the space has to
+  // be reserved.
+  const pricesEnabled = !!(
+    window.globeShippingRatesConfig && window.globeShippingRatesConfig.enabled
+  );
+
+  // Markup for a price slot, laid out at its final height from the first paint.
+  function priceSlotHtml(id, color) {
+    return '<div id="' + id + '" class="globe-delivery-price" style="display: '
+      + (pricesEnabled ? 'block' : 'none')
+      + '; font-size: 13px; line-height: 18px; font-weight: 600; color: ' + color
+      + '; margin-top: 4px;">'
+      + (pricesEnabled ? '<span class="globe-price-skeleton"></span>' : '')
+      + '</div>';
+  }
+
+  // Local pickup card (GLO-645). Like the home card it is a plain choice: the
+  // store is picked in checkout, which the prefill asset opens on Store pickup.
+  // No price slot — Shopify local pickup is always free, and the merchant's
+  // own text says so if they want it said.
+  function localCardHtml(selectorId, layout) {
+    const vertical = layout === 'vertical';
+    return '<label class="globe-delivery-option" data-delivery-method="local" style="'
+      + 'flex:' + (vertical ? 'none' : '1') + ';width:' + (vertical ? '100%' : 'auto')
+      + ';max-width:' + (vertical ? 'none' : '340px') + ';min-height:80px;display:flex;'
+      + 'flex-direction:column;align-items:center;justify-content:center;padding:12px 16px;'
+      + 'border:2px solid ' + config.cardBorderColor + ';border-radius:12px;cursor:pointer;'
+      + 'transition:all 0.25s cubic-bezier(0.4, 0, 0.2, 1);background:' + config.cardBgColor
+      + ';position:relative;">'
+      + '<input type="radio" name="globe-delivery-method-' + selectorId + '" value="local" id="globe-delivery-local-'
+      + selectorId + '" style="position:absolute;opacity:0;pointer-events:none;" />'
+      + '<div style="display:flex;flex-direction:column;align-items:center;text-align:center;">'
+      + '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="' + config.iconColor
+      + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom:10px;">'
+      + '<path d="M3 9l1.5-5h15L21 9"></path><path d="M4 9v11h16V9"></path><path d="M9 20v-6h6v6"></path></svg>'
+      + '<div style="font-weight:400;font-size:15px;color:' + config.cardTitleColor + ';">'
+      + config.localPickupText + '</div>'
+      + (config.localPickupSubtext
+        ? '<div style="font-size:13px;color:' + config.textColor + ';margin-top:4px;opacity:0.8;">'
+          + config.localPickupSubtext + '</div>'
+        : '')
+      + '</div></label>';
+  }
+
+  // What identifies the carrier of the cart's saved point, or null.
+  function carrierRefOf(cart) {
+    try {
+      const point = JSON.parse(cart.attributes.globe_PickupPointData);
+      return { provider: point.provider, providerShopId: point.providerShopId, countryCode: point.countryCode, externalCarrier: (point.special && point.special.externalCarrier) || null };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Carrier logo and name of the selected point (GLO-830). Twin of
+  // globe_cart_pointCarrier in src/cart-widget/cart-pickup-selector.js, which
+  // explains the rules; that file loads only after the card is drawn.
+  function pointCarrierLabel(point, shopConfig) {
+    const PLATFORM_CARRIERS = ['sendcloud', 'shippypro-pudo', 'boxpi', 'boxtal', 'woot', 'ecolet', 'maersk', 'springgds', 'landmark-global'];
+    if (!point || !shopConfig) return null;
+    const country = String(point.countryCode || '').toLowerCase();
+    // Carriers with no rate mapped anywhere are not offered (as in the map).
+    const carriers = (shopConfig.carriers || []).filter(c =>
+      c.shippingMethods && Object.values(c.shippingMethods).some(m => m && m.length > 0));
+    const displayName = c => (c.localizedNames && c.localizedNames[country]) || c.name || c.code || '';
+    const serves = c => !country || ['all', country].some(key =>
+      c.shippingMethods[key] && c.shippingMethods[key].length > 0);
+    const names = new Set(carriers.filter(serves).map(c => displayName(c).toLowerCase()));
+    if (names.size < 2) return null;
+    const same = carriers.filter(c => c.code === point.provider);
+    const carrier = same.find(c => c.id && c.id === point.providerShopId) || same[0];
+    if (!carrier || PLATFORM_CARRIERS.includes(carrier.code)) return null;
+    if (carrier.code === 'packeta' && point.externalCarrier) return null;
+    const name = displayName(carrier);
+    if (!name || /\bcustom\b/i.test(name)) return null;
+    return { name: name, icon: carrier.icon || '' };
+  }
+
+  // Swaps a slot's skeleton for the resolved price, or collapses it when there
+  // is nothing to show.
+  function settlePriceSlot(slot, label) {
+    slot.dataset.globeResolved = 'true';
+    slot.textContent = label || '';
+    slot.style.display = label ? 'block' : 'none';
+  }
+
+  // The point the last price pass was for; answers for any other come too late.
+  // Point ids repeat across carriers, so the instance is part of it.
+  let selectedPointKey = '';
+
+  // Prices the carrier instance the customer actually picked, rather than the
+  // cheapest pickup rate in the store: the saved point carries the shipping
+  // methods of its own instance, which is what tells PPL ParcelShop apart from
+  // PPL Výdejní box (GLO-478).
+  function renderSelectedPointPrice(cart) {
+    if (!window.__globeRates || !window.__globeRates.enabled) return;
+    const findSlots = function () {
+      return Array.from(document.querySelectorAll('[id^="globe-price-pickup-sel-"]'));
+    };
+    const slots = findSlots();
+    if (!slots.length) return;
+    let methods = null;
+    let instanceId = null;
+    let pointKey = '';
+    try {
+      const point = JSON.parse(cart.attributes.globe_PickupPointData);
+      methods = point.shippingMethods;
+      instanceId = point.providerShopId || null;
+      if (point.id) pointKey = (instanceId || '') + '|' + point.id;
+    } catch (e) { /* no saved point data — fall back to the pickup group price */ }
+    selectedPointKey = pointKey;
+    // The synced price is per instance, so the id beats matching by method name.
+    window.__globeRates.labelForPoint(instanceId, methods).then(function (label) {
+      if (pointKey !== selectedPointKey) return;
+      // Slots may have come since, and a theme may have taken a drawer out to
+      // put it back later: both get the price.
+      new Set(slots.concat(findSlots())).forEach(function (slot) {
+        // A pass that comes back empty for the point already on screen is a
+        // hiccup, not free delivery, so the figure stays. A different point
+        // never inherits it — that price says nothing about the new one.
+        if (!label && pointKey && slot.dataset.globePricedPoint === pointKey) return;
+        settlePriceSlot(slot, label);
+        slot.dataset.globePricedPoint = label ? pointKey : '';
+      });
+    });
+  }
+
+  // The rates asset loads after the first render can start (GLO-642), which
+  // then finds no __globeRates and leaves the price slots empty. Fill them
+  // once it announces itself. If it lands before the cards, the render path
+  // calls renderCardPrices() itself.
+  document.addEventListener('globe:rates-ready', function () {
+    renderCardPrices();
+    window.__globeCart.fetchCart().then(renderSelectedPointPrice).catch(function () {});
+  }, { once: true });
+
+  // Which cards the next render draws, decided from cart-config in tryRender().
+  let showPickupCard = true;
+  let showLocalCard = false;
+
+  // Track if already rendered to prevent duplicates
+  let isRendered = false;
+  let renderAttempts = 0;
+  let lastTargetElement = null;
+
+  const getShopConfig = window.__globeCart.getShopConfig; // one /cart-config per page
+  function isRegionSupported(shopConfig) {
+    if (!shopConfig) return true; // fail open
+    const country = window.__globeCart.resolvePickupCountry(shopConfig); // GLO-514
+    if (!country) return true; // fail open
+    const carriers = shopConfig.carriers || [];
+    const available = new Set();
+    carriers.forEach(c => {
+      if (c.shippingMethods) {
+        Object.keys(c.shippingMethods).forEach(cc => {
+          if (cc !== 'all' && cc.length === 2) available.add(cc.toLowerCase());
+        });
+      }
+    });
+    if (available.size === 0) return true; // no country restrictions configured — show widget
+    return available.has(country);
+  }
+
+  // Local pickup card (GLO-645): on, buyer's country among the merchant's (or none listed), and Cart
+  // API available (nothing else can open checkout on Store pickup).
+  function localPickupApplies(shopConfig) {
+    if (localPickup.enabled !== true || !shopConfig) return false;
+    if (!shopConfig.checkoutPrefill || shopConfig.checkoutPrefill.cartApiEnabled !== true) return false;
+    const countries = (Array.isArray(localPickup.countries) ? localPickup.countries : [])
+      .map(function (c) { return String(c).toLowerCase(); });
+    if (!countries.length) return true;
+    return countries.indexOf(window.__globeCart.resolvePickupCountry(shopConfig)) !== -1;
+  }
+
+  // Removes the rendered widget from the page (if any) and resets render state.
+  function removeWidget() {
+    const container = document.getElementById(`globe-delivery-selector-container-${blockId}`);
+    if (container) container.remove();
+    isRendered = false;
+    // With no cards on screen there is nothing to require, so release the
+    // checkout button rather than leaving it dimmed with no way to satisfy it.
+    if (window.__globeSelectionGate) window.__globeSelectionGate.refresh();
+  }
+
+  // ── Placement health beacon (GLO-491) ── On the cart page, no target after a
+  // grace period with shippable items → reported once per session; settings
+  // warns until a save or a later render in that session. Working stores send nothing.
+  const PLACEMENT_MISS_KEY = 'globePlacementMiss';
+  const PLACEMENT_MISS_GRACE_MS = 6000;
+  let placementMissTimer = null;
+  function isCartPage() {
+    // /cart, /cart/, and locale-prefixed /fr/cart or /en-gb/cart
+    return /^(\/[a-z]{2}(-[a-z]{2})?)?\/cart\/?$/i.test(location.pathname);
+  }
+  function postPlacementStatus(resolved) {
+    const selectors = (placementIsAutomatic ? currentAutoCandidates() : placement.targets)
+      .map(t => t.selector).filter(Boolean).slice(0, 12);
+    // The theme identity Shopify prints into every storefront page. The app
+    // has no other way to learn which theme a merchant runs, and "which
+    // themes are we invisible on" is exactly what a miss report is for.
+    const theme = (window.Shopify && window.Shopify.theme) || {};
+    fetch(`${config.apiBaseUrl}/placement-status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        resolved: resolved,
+        automatic: placementIsAutomatic,
+        path: location.pathname,
+        selectors: selectors,
+        theme: { name: theme.name, id: theme.id, schemaName: theme.schema_name, schemaVersion: theme.schema_version, storeId: theme.theme_store_id }
+      })
+    }).catch(() => {});
+  }
+  function schedulePlacementMissCheck() {
+    if (placementMissTimer || !isCartPage() || config.hideForCustomer || hideForProduct) return;
+    try { if (sessionStorage.getItem(PLACEMENT_MISS_KEY) === '1') return; } catch (e) { /* private mode: at most once per page load instead */ }
+    placementMissTimer = setTimeout(function () {
+      if (isRendered) return;
+      if (getPlacementTargets().length > 0) return; // a target exists now — rendering is merely pending (closed drawer, cart still loading)
+      Promise.all([window.__globeCart.fetchCart(), getShopConfig()])
+        .then(([cart, shopConfig]) => {
+          const hasPhysical = cart && Array.isArray(cart.items) && cart.items.some(item => item.requires_shipping);
+          if (!hasPhysical || !isRegionSupported(shopConfig)) return; // nothing should render here — not a miss
+          try { sessionStorage.setItem(PLACEMENT_MISS_KEY, '1'); } catch (e) { /* private mode */ }
+          postPlacementStatus(false);
+        })
+        .catch(() => {});
+    }, PLACEMENT_MISS_GRACE_MS);
+  }
+  function notePlacementHit() {
+    try {
+      if (sessionStorage.getItem(PLACEMENT_MISS_KEY) !== '1') return;
+      sessionStorage.removeItem(PLACEMENT_MISS_KEY);
+    } catch (e) { return; }
+    postPlacementStatus(true);
+  }
+
+  // ── Slide-out cart health beacon (GLO-731) ── Off the cart page, a checkout button on screen inside
+  // a cart drawer or popup the widget is not in: shoppers pass the widget by. Measured on the page,
+  // because selectors do not tell (Horizon has `.cart__ctas` on the cart page and in the drawer).
+  // Once per session; settings warns until a save, a dismissal or a week without a report.
+  const DRAWER_MISS_KEY = 'globeDrawerMiss';
+  const DRAWER_MISS_CHECKS = 2; // in a row, 2 s apart: a drawer that just opened gets its widget late
+  const DRAWER_SELECTOR = 'dialog, [role="dialog"], cart-drawer, cart-notification, [class*="drawer" i], [id*="drawer" i], ' +
+    '[class*="popup" i], [class*="flyout" i], [class*="mini-cart" i], [class*="minicart" i], [class*="side-cart" i], [class*="cart-notification" i]';
+  const DRAWER_CHECKOUT_SELECTOR = 'button[name="checkout"], input[name="checkout"], a[href^="/checkout"], a[href$="/checkout"]';
+  let drawerMissChecks = 0;
+  let drawerMissSent = false; // private mode: once per page load instead
+  let drawerSettled = false; // nothing to report for this cart, until it changes
+  function drawerMissReported() {
+    try { return drawerMissSent || sessionStorage.getItem(DRAWER_MISS_KEY) === '1'; } catch (e) { return drawerMissSent; }
+  }
+  // Reports are about what shoppers see: not the theme editor, a preview of another theme or the
+  // merchant's placement detection tab.
+  function isLiveStorefront() {
+    const shopify = window.Shopify || {};
+    return !shopify.designMode && !window.__globeDetect && (!shopify.theme || !shopify.theme.role || shopify.theme.role === 'main');
+  }
+  // Really shown: the middle of the button is the button. Covers drawers parked off screen, collapsed,
+  // clipped or behind the page; opacity and visibility still count as "there", hence the second look.
+  function isOnScreen(el) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    if (!hit || (hit !== el && !el.contains(hit))) return false;
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      if (getComputedStyle(node).opacity === '0') return false;
+    }
+    return getComputedStyle(el).visibility !== 'hidden';
+  }
+  // Outermost drawer-like ancestor: the nearest one is often only its footer. Never one around the
+  // page itself (themes put classes like "drawer-open" on body and page wrappers).
+  function drawerOf(el) {
+    let root = null;
+    for (let node = el.closest(DRAWER_SELECTOR); node; node = node.parentElement && node.parentElement.closest(DRAWER_SELECTOR)) {
+      if (node === document.body || node === document.documentElement || node.querySelector('main, #MainContent')) break;
+      root = node;
+    }
+    return root;
+  }
+  // Is the widget where the shopper can see it, whatever the theme calls the box around it?
+  function isWidgetInView() {
+    return Array.prototype.some.call(document.querySelectorAll('[id^="globe-delivery-selector-container-"]'), function (el) {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && r.right > 0 && r.left < window.innerWidth;
+    });
+  }
+  // A drawer is open with a checkout button, and the widget is neither in an open one nor on its way
+  // (a location it renders into is inside, maybe hidden on purpose).
+  function isDrawerUncovered() {
+    const roots = [];
+    document.querySelectorAll(DRAWER_CHECKOUT_SELECTOR).forEach(function (button) {
+      const root = drawerOf(button);
+      if (root && isOnScreen(button)) roots.push(root);
+    });
+    if (!roots.length || isWidgetInView()) return false;
+    const inside = getPlacementTargets().map(function (t) { return document.querySelector(t.selector); })
+      .concat(Array.from(document.querySelectorAll('[id^="globe-delivery-selector-container-"]')));
+    return !roots.some(function (root) { return inside.some(function (el) { return !!el && root.contains(el); }); });
+  }
+  function checkDrawerCoverage() {
+    if (drawerSettled || drawerMissReported() || document.hidden || isCartPage() || config.hideForCustomer || hideForProduct || !isLiveStorefront()) return;
+    drawerMissChecks = isDrawerUncovered() ? drawerMissChecks + 1 : 0;
+    if (drawerMissChecks < DRAWER_MISS_CHECKS) return;
+    drawerMissChecks = 0;
+    drawerSettled = true; // one look per cart: a cart event asks again
+    Promise.resolve()
+      .then(() => window.__globeCart.fetchCart())
+      .then(cart => {
+        const hasPhysical = cart && Array.isArray(cart.items) && cart.items.some(item => item.requires_shipping);
+        // Nothing should render here, or this shopper has already chosen in the cart: not a miss.
+        if (!hasPhysical || (cart.attributes && cart.attributes.globe_DeliveryMethod)) return;
+        return Promise.all([getShopConfig(), cartHasHiddenProduct(cart)]).then(([shopConfig, hide]) => {
+          if (hide || !shopConfig || !isRegionSupported(shopConfig) || drawerMissReported()) return;
+          if (!isDrawerUncovered()) { // closed, or the widget arrived meanwhile
+            drawerSettled = false;
+            return;
+          }
+          drawerMissSent = true;
+          try { sessionStorage.setItem(DRAWER_MISS_KEY, '1'); } catch (e) { /* private mode */ }
+          // No page path: it can carry customer tokens (/account/reset/…).
+          const theme = (window.Shopify && window.Shopify.theme) || {};
+          return fetch(`${config.apiBaseUrl}/placement-status`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              drawer: 'missing',
+              theme: { name: theme.name, id: theme.id, schemaName: theme.schema_name, schemaVersion: theme.schema_version, storeId: theme.theme_store_id }
+            })
+          });
+        });
+      })
+      .catch(() => {});
+  }
+  window.__globeCart.onCartEvent(function () { drawerSettled = false; });
+
+  // B2B / wholesale hide (GLO-455). No widget and shipping rates untouched; only
+  // Globe's own leftover selection (a point picked before signing in) is cleared,
+  // since the buyer has no UI left to undo it. Once per session: with no widget,
+  // nothing can go stale again within it.
+  const STALE_CLEAR_CACHE_KEY = 'globeStaleSelectionCleared';
+  let staleSelectionCleared = (function () {
+    try { return sessionStorage.getItem(STALE_CLEAR_CACHE_KEY) === '1'; }
+    catch (e) { return false; }
+  })();
+  function clearStaleSelection() {
+    if (staleSelectionCleared || globeClearingSelection) return;
+    staleSelectionCleared = true;
+    try { sessionStorage.setItem(STALE_CLEAR_CACHE_KEY, '1'); } catch (e) { /* private mode */ }
+    clearGlobeAttributes().catch(function () {
+      // Let a later cart event retry — a failed clear must not stay latched.
+      staleSelectionCleared = false;
+      try { sessionStorage.removeItem(STALE_CLEAR_CACHE_KEY); } catch (e) { /* private mode */ }
+    });
+  }
+
+  // Writes only when Globe's attributes are in the cart.
+  function clearGlobeAttributes() {
+    return window.__globeCart.fetchCart()
+      .then(function (cart) {
+        const attrs = (cart && cart.attributes) || {};
+        if (!attrs.globe_DeliveryMethod && !attrs.globe_PickupPointId && !attrs.globe_PickupPointData) {
+          return null; // nothing of ours in the cart — no write
+        }
+        return fetch('/cart/update.js', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            attributes: {
+              globe_DeliveryMethod: '',
+              globe_PickupPointId: '',
+              globe_PickupPointName: '',
+              globe_PickupPointAddress: '',
+              globe_PickupPointData: ''
+            }
+          })
+        }).then(function (r) { return r.json(); });
+      })
+      .then(function (cart) {
+        if (!cart) return;
+        globeLastKnownCart = cart;
+        window.__globeCart.seedCart(cart);
+        setCachedCartState({ deliveryMethod: null, pickupPointName: null, pickupPointAddress: null });
+      });
+  }
+
+  // Product tag gate (GLO-685), lookups in globe-product-tags.js. No widget and
+  // no pickup point while the cart holds a tagged product; checkout hides the
+  // pickup rates itself (delivery-customization).
+  const hideProductTags = config.hideForProductTags;
+  let hideForProduct = hideProductTags.length > 0 && config.hideForCartAtLoad;
+  let productTagGate = null;
+  function cartHasHiddenProduct(cart) {
+    if (!hideProductTags.length) return Promise.resolve(false);
+    return window.__globeCart.loadAsset(boot.assets.productTags)
+      .then(function () {
+        productTagGate = productTagGate || window.__globeProductTags(hideProductTags, config.productTagSeed);
+        return productTagGate(cart);
+      })
+      .catch(function () { return false; });
+  }
+  function applyProductHide() {
+    hideForProduct = true;
+    removeWidget();
+    if (!globeClearingSelection) clearGlobeAttributes().catch(function () { /* next cart change retries */ });
+  }
+  // Every page: a point picked earlier goes even where no widget renders.
+  function refreshProductGate() {
+    if (!hideProductTags.length) return Promise.resolve();
+    return window.__globeCart.fetchCart()
+      .then(cartHasHiddenProduct)
+      .then(function (hide) {
+        if (hide) applyProductHide();
+        else hideForProduct = false;
+      })
+      .catch(function () { /* keep the last verdict */ });
+  }
+
+  // Wrapper to prevent duplicate renders
+  function tryRender() {
+    renderAttempts++;
+
+    // B2B / wholesale customers: never render; only clean up Globe's own
+    // leftover selection (see clearStaleSelection above).
+    if (config.hideForCustomer) {
+      removeWidget();
+      clearStaleSelection();
+      return;
+    }
+
+    if (hideForProduct) {
+      removeWidget();
+      return;
+    }
+
+    // Fast bail-out: if the target element doesn't exist yet, skip the async fetch entirely.
+    // Prevents unnecessary /cart.js calls when the observer fires before the cart drawer
+    // HTML has been fully injected (lazy-rendered AJAX cart drawers).
+    const targets = getPlacementTargets();
+    const anyTargetNowExists = targets.some(tc => document.querySelector(tc.selector));
+    if (!anyTargetNowExists) {
+      schedulePlacementMissCheck();
+      return;
+    }
+
+    // GLO-642: start the map widget and rates download now, so they are in
+    // by the time the buyer taps the pickup card. Repeat calls are free.
+    window.__globeCart.loadWidgetAssets().catch(function (err) { console.error(err); });
+
+    // Fetch cart state and shop config in parallel.
+    Promise.all([
+      window.__globeCart.fetchCart(),
+      getShopConfig()
+    ])
+      .then(([cart, shopConfig]) => cartHasHiddenProduct(cart).then(hide => [cart, shopConfig, hide]))
+      .then(([cart, shopConfig, hideForCartProduct]) => {
+        if (hideForCartProduct) {
+          applyProductHide();
+          return;
+        }
+        const hasPhysical = Array.isArray(cart.items) && cart.items.some(item => item.requires_shipping);
+        if (!hasPhysical) {
+          removeWidget();
+          return;
+        }
+        // Region check — skip rendering if this market has neither pickup
+        // points nor local pickup. With only local pickup, the widget shows
+        // home + local and no pickup-point card.
+        const pickupSupported = isRegionSupported(shopConfig);
+        const localSupported = localPickupApplies(shopConfig);
+        if (!pickupSupported && !localSupported) {
+          return;
+        }
+        showPickupCard = pickupSupported;
+        showLocalCard = localSupported;
+        // Cart has physical items and region is supported — proceed.
+        tryRenderInner();
+        applyDisabledStates(cart);
+      })
+      .catch(() => {
+        // On fetch error, proceed with render (fail open)
+        tryRenderInner();
+        applyDisabledStates();
+      });
+  }
+
+  function tryRenderInner() {
+    // Check if container still exists in DOM (might have been cleared by theme)
+    const existingContainer = document.getElementById(`globe-delivery-selector-container-${blockId}`);
+    
+    // Check if any target element exists and if our widget is inside it
+    const targets = getPlacementTargets();
+    let containerStillValid = false;
+    
+    targets.forEach(targetConfig => {
+      const currentTargetElement = document.querySelector(targetConfig.selector);
+      if (currentTargetElement && existingContainer && currentTargetElement.contains(existingContainer)) {
+        containerStillValid = true;
+      }
+    });
+    
+    if (containerStillValid) {
+      const containerInTarget = true;
+      if (!containerInTarget) {
+        isRendered = false;
+      }
+    }
+    
+    if (existingContainer && existingContainer.parentElement && isRendered) {
+      // Check if it's actually visible (dialog/drawer might have been closed/reopened)
+      const isVisible = existingContainer.offsetWidth > 0 && existingContainer.offsetHeight > 0;
+      if (isVisible) {
+        return;
+      } else {
+        // Widget is in DOM but hidden (drawer is closed).
+        // The body observer (attributeFilter: ['open']) will fire when the drawer opens,
+        // or the periodic setInterval will catch any missed cases.
+        return;
+      }
+    }
+    
+    if (existingContainer && !existingContainer.parentElement) {
+      isRendered = false;
+    }
+    
+    // If container exists but isRendered is false, remove the old container first
+    if (existingContainer && !isRendered) {
+      existingContainer.remove();
+    }
+    
+    renderDeliverySelector();
+    
+    // Check if render was successful
+    const container = document.getElementById(`globe-delivery-selector-container-${blockId}`);
+    if (container && container.parentElement) {
+      const isVisible = container.offsetWidth > 0 && container.offsetHeight > 0;
+      isRendered = true;
+      lastTargetElement = container.parentElement;
+      notePlacementHit();
+
+      if (!isVisible) {
+
+      }
+    } else {
+      // Container not in DOM yet, will retry
+      schedulePlacementMissCheck();
+    }
+  }
+  
+  // First render on DOMContentLoaded, as when this was inline: a deferred script runs with the
+  // document parsed but before that event, and gate/prefill/events (deferred after it) must be
+  // set up first. Run late (after DOMContentLoaded, e.g. injected): render now; 'load' is only a
+  // fallback where the navigation timing is unavailable. The guard renders once.
+  let firstRenderDone = false;
+  function firstRender() {
+    if (firstRenderDone) return;
+    firstRenderDone = true;
+    tryRender();
+  }
+  let domContentLoadedFired = false;
+  try {
+    const nav = performance.getEntriesByType('navigation')[0];
+    domContentLoadedFired = !!(nav && nav.domContentLoadedEventStart > 0);
+  } catch (e) { /* no Navigation Timing: rely on the events below */ }
+  if (document.readyState === 'complete' || domContentLoadedFired) {
+    firstRender();
+  } else {
+    document.addEventListener('DOMContentLoaded', firstRender);
+    window.addEventListener('load', firstRender);
+  }
+  if (hideForProduct) refreshProductGate();
+
+  // Every cart event name flows through the shared debounced pipeline: one user action = one
+  // tryRender() pass.
+  window.__globeCart.onCartEvent(function() {
+    const existingContainer = document.getElementById(`globe-delivery-selector-container-${blockId}`);
+    if (!existingContainer || !existingContainer.parentElement) {
+      isRendered = false;
+    }
+    refreshProductGate().then(function () {
+      tryRender();
+      // Rates are priced against the cart, so a contents change invalidates them.
+      // tryRender() is a no-op on an already-rendered widget, hence the separate call.
+      if (!hideForProduct) renderCardPrices();
+    });
+  });
+
+  
+  // MutationObserver to detect when cart drawer appears OR is re-rendered
+  // Debounced to avoid dozens of concurrent tryRender() calls during large DOM insertions
+  let observerDebounceTimer = null;
+  const observer = new MutationObserver(function(mutations) {
+    // Fast-path: check if any mutation touched the open attribute on a cart-like element.
+    // This handles themes like <cart-drawer> that show/hide via open="" attribute (not <dialog>).
+    let openAttributeChanged = false;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      if (m.type === 'attributes' && m.attributeName === 'open') {
+        // An element gained/lost the open attribute - could be the cart drawer opening
+        openAttributeChanged = true;
+        break;
+      }
+    }
+
+    if (openAttributeChanged) {
+      // Something got [open] — check if our target is now inside an open container
+      const targets = getPlacementTargets();
+      let shouldRender = false;
+      targets.forEach(targetConfig => {
+        const targetElement = document.querySelector(targetConfig.selector);
+        if (!targetElement) return;
+        if (targetElement.closest('[open]') || !targetElement.closest('[open], dialog')) {
+          shouldRender = true;
+        }
+      });
+      if (shouldRender) {
+        const existingContainerOnOpen = document.getElementById(`globe-delivery-selector-container-${blockId}`);
+        if (!existingContainerOnOpen || !existingContainerOnOpen.parentElement) {
+          isRendered = false;
+        }
+        clearTimeout(observerDebounceTimer);
+        observerDebounceTimer = setTimeout(tryRender, 50);
+        return;
+      }
+    }
+
+    // Only cart-related childList changes (not carousels, lazy images…) and never our own container;
+    // the 2s interval below catches class-toggled drawers.
+    const ownContainerId = `globe-delivery-selector-container-${blockId}`;
+    const targetSelectors = (placementIsAutomatic ? currentAutoCandidates() : placement.targets).map(t => t.selector);
+    function isCartRelatedNode(node) {
+      if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+      // node.id/className are objects on SVG elements. A bare <img> (fly-to-cart clones) is never a
+      // drawer.
+      if (node.tagName === 'IMG') return false;
+      const id = typeof node.id === 'string' ? node.id : '';
+      if (id === ownContainerId || node.closest?.(`#${ownContainerId}`)) return false; // our own widget
+      const cls = typeof node.className === 'string' ? node.className : '';
+      if (id.includes('cart') || cls.includes('cart')) return true;
+      return targetSelectors.some(sel => {
+        try { return node.matches?.(sel) || node.querySelector?.(sel); }
+        catch (e) { return false; }
+      });
+    }
+
+    let cartRelatedChange = false;
+    for (let i = 0; i < mutations.length && !cartRelatedChange; i++) {
+      const m = mutations[i];
+      if (m.type !== 'childList') continue;
+      for (let j = 0; j < m.addedNodes.length; j++) {
+        if (isCartRelatedNode(m.addedNodes[j])) { cartRelatedChange = true; break; }
+      }
+      if (cartRelatedChange) break;
+      for (let j = 0; j < m.removedNodes.length; j++) {
+        if (isCartRelatedNode(m.removedNodes[j])) { cartRelatedChange = true; break; }
+      }
+    }
+    if (!cartRelatedChange) return;
+
+    // Our container going missing is answered now, not after the debounce: every ms until it is back
+    // is a visible flash (533ms measured).
+    if (!document.getElementById(`globe-delivery-selector-container-${blockId}`)) {
+      try { tryRender(); } catch (e) {}
+    }
+
+    // Debounce structural (childList) changes to prevent flooding tryRender()
+    // when large cart HTML is injected (many nodes at once)
+    clearTimeout(observerDebounceTimer);
+    observerDebounceTimer = setTimeout(function() {
+      // Check if our container was removed (cart re-rendered)
+      const existingContainer = document.getElementById(`globe-delivery-selector-container-${blockId}`);
+      if (existingContainer && !existingContainer.parentElement) {
+        isRendered = false;
+      }
+      
+      // Check if any target element exists (might have appeared or been re-rendered)
+      const targets = getPlacementTargets();
+      let anyTargetExists = false;
+      
+      targets.forEach(targetConfig => {
+        if (document.querySelector(targetConfig.selector)) {
+          anyTargetExists = true;
+        }
+      });
+      
+      if (anyTargetExists) {
+        let foundContainer = false;
+        targets.forEach(targetConfig => {
+          const target = document.querySelector(targetConfig.selector);
+          if (target && target.querySelector(`#globe-delivery-selector-container-${blockId}`)) {
+            foundContainer = true;
+          }
+        });
+        
+        if (!foundContainer && !isRendered) {
+          tryRender();
+        } else if (!foundContainer && isRendered) {
+          isRendered = false;
+          tryRender();
+        }
+      }
+    }, 50);
+  });
+  
+  // Observe body for cart drawer injection AND open attribute changes.
+  // We watch open attribute changes because themes like <cart-drawer> show/hide
+  // via open="" attribute (not a native <dialog>), and childList alone misses this.
+  if (document.body) {
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['open'] // Only watch the open attribute to keep overhead minimal
+    });
+  }
+  
+  // Periodic check as failsafe (every 2 seconds when cart target is in the DOM)
+  setInterval(function() {
+    try { checkDrawerCoverage(); } catch (e) { /* never in the way of the render below */ }
+    const targets = getPlacementTargets();
+    let hasVisibleTarget = false;
+    
+    targets.forEach(targetConfig => {
+      if (document.querySelector(targetConfig.selector)) {
+        hasVisibleTarget = true;
+      }
+    });
+    
+    if (!hasVisibleTarget) return;
+    
+    let foundContainer = false;
+    targets.forEach(targetConfig => {
+      const target = document.querySelector(targetConfig.selector);
+      if (target && target.querySelector(`#globe-delivery-selector-container-${blockId}`)) {
+        foundContainer = true;
+      }
+    });
+    
+    // Rebuild only when the widget is gone from the page, not merely moved by a theme re-render (a
+    // rebuild flashes, e.g. on tab refocus).
+    if (!foundContainer && document.getElementById(`globe-delivery-selector-container-${blockId}`)) {
+      foundContainer = true;
+    }
+
+    if (!foundContainer) {
+      isRendered = false;
+      tryRender();
+    }
+  }, 2000); // Check every 2 seconds
+  
+  // Debug helper - expose to console for merchants to test
+  window.globeDeliverySelectorDebug = {
+    config: config,
+    isRendered: () => isRendered,
+    renderAttempts: () => renderAttempts,
+    forceRender: () => {
+
+      isRendered = false;
+      tryRender();
+    },
+    checkTarget: () => {
+      const targets = getPlacementTargets();
+
+      targets.forEach((targetConfig, index) => {
+        const target = document.querySelector(targetConfig.selector);
+
+        if (target) {
+
+        }
+      });
+    }
+  };
+
+})();

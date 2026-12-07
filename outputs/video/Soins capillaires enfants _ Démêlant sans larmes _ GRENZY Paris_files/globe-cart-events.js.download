@@ -1,0 +1,120 @@
+// Globe — cart change announcements for the cart widget (GLO-504, GLO-642)
+//
+// Loaded on every storefront page, like the block itself. The shipping-rates
+// asset and the map widget are only fetched once a placement target exists
+// (GLO-642), but cart changes have to be heard everywhere: an add to cart on
+// a product page is what makes a theme's drawer, the prefill cache and the
+// checkout gate catch up. This hook used to live in globe-shipping-rates.js
+// and still loads at the same point in the page (deferred, after the prefill
+// module), so themes see the same fetch wrapper order as before.
+(function () {
+  'use strict';
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Cart mutations, for themes that announce none (GLO-504)
+  //
+  // Prices are figured against the cart, so a quantity change has to redraw
+  // them. The block listens for cart:updated and four siblings, but a theme is
+  // under no obligation to dispatch any of them: Dawn publishes through its own
+  // in-module pub/sub, so on its cart page nothing outside the theme ever hears
+  // that the cart changed. Measured on a live store — two quantity changes, not
+  // one request to /cart-prices — and the card went on promising free delivery
+  // after the cart dropped back under the free-shipping threshold.
+  //
+  // The DOM is no help either: that theme leaves our container in place, so
+  // neither the MutationObserver nor the reattach path notices anything.
+  //
+  // What every theme and app does share is the cart AJAX API, so the change is
+  // caught there and re-announced as the event the block already debounces. The
+  // response body is handed over as detail.cart when it is one, which spares
+  // the pipeline a refetch; /cart/add.js answers with the line item instead, and
+  // the pipeline then fetches for itself.
+  //
+  // Announced only when the cart really moved. A theme that reacts to
+  // cart:updated by writing to the cart would otherwise be handed its own tail
+  // to chase.
+  //
+  // The wrapper is transparent on purpose: the caller's promise, response and
+  // body are untouched — the copy we read comes from clone() — and everything
+  // thrown on the way is swallowed. A cart update must never break because a
+  // shipping price wanted redrawing.
+  //
+  // XHR callers are not covered. Dawn and every modern theme reach the cart API
+  // with fetch.
+  var CART_WRITE = /\/cart\/(add|change|update|clear)(\.js|\.json)?(\?|$)/;
+  var CART_UPDATE = /\/cart\/update(\.js|\.json)?(\?|$)/;
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // A home choice lasts until the cart's contents change (GLO-906)
+  //
+  // "Home delivery" picked in the widget is a cart attribute, so it outlived
+  // the products it was picked for: the buyer added something weeks later and
+  // checkout still hid the pickup rates, with no hint why. Once the lines
+  // change, the choice is cleared and the buyer chooses again. A picked pickup
+  // point stays: it is a place, not a choice about these products.
+  //
+  // Add, change and clear always move lines. Update moves them only with
+  // `updates`; our own widget writes attributes through update and must not
+  // clear what it just saved.
+  function movesLines(url, init) {
+    if (!CART_UPDATE.test(url)) return true;
+    var body = init && init.body;
+    if (typeof body === 'string') return /"updates"|updates\[|(^|&)updates=/.test(body);
+    if (body && typeof body.keys === 'function') {
+      var keys = Array.from(body.keys());
+      return keys.some(function (k) { return k.indexOf('updates') === 0; });
+    }
+    return false;
+  }
+
+  function clearHomeChoice(cart) {
+    var attrs = (cart && cart.attributes) || {};
+    if (attrs.globe_DeliveryMethod !== 'home') return null;
+    return nativeFetch('/cart/update.js', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ attributes: { globe_DeliveryMethod: '' } }),
+    }).then(function (res) { return res && res.ok ? res.json() : null; });
+  }
+
+  if (window.fetch && !window.__globeCartFetchHooked) {
+    window.__globeCartFetchHooked = true;
+    var nativeFetch = window.fetch;
+    var lastCartSig = null;
+    window.fetch = function (input, init) {
+      var out = nativeFetch.apply(this, arguments);
+      try {
+        var url = typeof input === 'string' ? input : (input && input.url) || '';
+        if (!CART_WRITE.test(url)) return out;
+        var linesMoved = movesLines(url, init);
+        out.then(function (res) {
+          if (!res || !res.ok) return;
+          return res.clone().json().then(function (body) {
+            var cart = body && typeof body.item_count === 'number' ? body : null;
+            if (linesMoved) {
+              // /cart/add.js answers with the line item, so read the cart.
+              var fresh = cart ? Promise.resolve(cart)
+                : nativeFetch('/cart.js').then(function (r) { return r.json(); });
+              fresh.then(clearHomeChoice).then(function (cleared) {
+                if (!cleared) return;
+                lastCartSig = null;
+                document.dispatchEvent(new CustomEvent('cart:updated', {
+                  bubbles: true,
+                  detail: { cart: cleared },
+                }));
+              }).catch(function () {});
+            }
+            var sig = cart ? cart.item_count + '|' + cart.total_price : null;
+            if (sig && sig === lastCartSig) return;
+            lastCartSig = sig;
+            document.dispatchEvent(new CustomEvent('cart:updated', {
+              bubbles: true,
+              detail: cart ? { cart: cart } : {},
+            }));
+          });
+        }).catch(function () {});
+      } catch (e) { /* a broken hook must not break the theme's cart */ }
+      return out;
+    };
+  }
+})();

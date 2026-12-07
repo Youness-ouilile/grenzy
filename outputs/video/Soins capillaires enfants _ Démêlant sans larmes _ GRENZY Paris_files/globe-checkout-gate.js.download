@@ -1,0 +1,175 @@
+// Globe — require a delivery choice before checkout (GLO-478 follow-up)
+//
+// Lives in an asset rather than in pickup-selector.liquid because a theme app
+// extension caps its total Liquid content at 100 KB and the block is close to
+// it. Configured from the block via window.globeCheckoutGateConfig, which is
+// set inline so the prefill module can read the flag synchronously; this file
+// is deferred and publishes window.__globeSelectionGate when it runs.
+
+(function () {
+  'use strict';
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Require a delivery choice before checkout (merchant opt-in)
+  //
+  // The checkout button is dimmed and, when clicked, reveals a message under
+  // the delivery cards instead of leaving for checkout. It is deliberately
+  // not a real `disabled` attribute: a disabled button fires no click, so the
+  // customer would get no explanation for why nothing happened.
+  //
+  // Two rules keep this from ever stranding a shopper:
+  //  - it only blocks while a delivery card is actually on screen. A cart the
+  //    widget never rendered into — digital-only, unsupported region, a B2B
+  //    customer, a theme whose selector did not match — checks out untouched.
+  //  - the state is recomputed from the cart on every cart event, so it
+  //    releases the moment a choice is saved rather than latching.
+  // ─────────────────────────────────────────────────────────────────────────
+  var CONFIG = window.globeCheckoutGateConfig || {};
+  var gateEnabled = CONFIG.enabled === true;
+  var message = CONFIG.message || 'Select a delivery option before continuing to checkout.';
+  // GLO-951: on a page without the widget (merchant limited it to some pages)
+  // the block sets redirectTo, the page that has it, and the cart attributes
+  // as rendered. A checkout click with no saved choice goes there instead.
+  // Empty redirectTo (customer or cart the widget is hidden for) never blocks.
+  var redirectTo = typeof CONFIG.redirectTo === 'string' ? CONFIG.redirectTo : null;
+  let selectionSatisfied = CONFIG.attrs ? computeSelectionSatisfied({ attributes: CONFIG.attrs }) : false;
+  // Inline styles a dimmed button had before we touched it, so restoring
+  // never clobbers a theme's own inline opacity/cursor.
+  const gateOriginalStyle = new WeakMap();
+
+  function visibleWidgetContainer() {
+    const containers = document.querySelectorAll('[id^="globe-delivery-selector-container-"]');
+    for (let i = 0; i < containers.length; i++) {
+      if (containers[i].getClientRects().length) return containers[i];
+    }
+    return null;
+  }
+
+  // A saved choice, read from the cart rather than from our own radios: the
+  // cart attributes are what checkout and the validation function go on.
+  // With the home card hidden (GLO-701), a home choice saved before is no
+  // choice: the block clears it, but this gate may read the cart first.
+  function computeSelectionSatisfied(cart) {
+    const attrs = (cart && cart.attributes) || {};
+    const method = attrs.globe_DeliveryMethod;
+    if (method === 'home') return CONFIG.hideHome !== true;
+    if (method === 'local') return true;
+    if (method === 'pickup') return !!attrs.globe_PickupPointId;
+    return false;
+  }
+
+  function isCheckoutBlocked() {
+    if (!gateEnabled || selectionSatisfied) return false;
+    if (redirectTo !== null) return redirectTo !== '';
+    return !!visibleWidgetContainer();
+  }
+
+  function gateMessageFor(container) {
+    const id = 'globe-selection-error-' + container.id;
+    let el = document.getElementById(id);
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = id;
+    el.setAttribute('role', 'alert');
+    el.style.cssText = [
+      'display:none', 'margin-top:10px', 'padding:10px 12px', 'border-radius:8px',
+      'background:#fef2f2', 'border:1px solid #fecaca', 'color:#b91c1c',
+      'font-size:14px', 'line-height:1.4'
+    ].join(';');
+    el.textContent = message;
+    container.appendChild(el);
+    return el;
+  }
+
+  // Called from a blocked checkout click.
+  function reportCheckoutBlocked() {
+    if (redirectTo) { window.location.href = redirectTo; return; }
+    const container = visibleWidgetContainer();
+    if (!container) return;
+    const el = gateMessageFor(container);
+    el.textContent = message;
+    el.style.display = 'block';
+    if (typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }
+
+  function hideGateMessages() {
+    document.querySelectorAll('[id^="globe-selection-error-"]').forEach(function (el) {
+      el.style.display = 'none';
+    });
+  }
+
+  // Dims (or restores) the checkout buttons the prefill module owns. Only its
+  // clones are touched — an untouched theme button is left exactly as it is.
+  function applyCheckoutButtonState(blocked) {
+    if (redirectTo !== null) blocked = false; // the button still works, it leads to the widget
+    document.querySelectorAll('[data-globe-checkout]').forEach(function (btn) {
+      if (blocked) {
+        if (!gateOriginalStyle.has(btn)) {
+          gateOriginalStyle.set(btn, { opacity: btn.style.opacity, cursor: btn.style.cursor });
+        }
+        btn.setAttribute('aria-disabled', 'true');
+        btn.style.opacity = '0.5';
+        btn.style.cursor = 'not-allowed';
+      } else if (gateOriginalStyle.has(btn)) {
+        const prev = gateOriginalStyle.get(btn);
+        gateOriginalStyle.delete(btn);
+        btn.removeAttribute('aria-disabled');
+        btn.style.opacity = prev.opacity || '';
+        btn.style.cursor = prev.cursor || '';
+      }
+    });
+  }
+
+  // Recomputed from the authoritative cart, never accumulated.
+  function updateCheckoutGate(cart) {
+    if (!gateEnabled) return;
+    // On a stub page no card tells us the cart needs a choice: one with
+    // nothing to ship (digital only, empty) needs none.
+    if (cart) {
+      selectionSatisfied = computeSelectionSatisfied(cart) || (redirectTo !== null &&
+        Array.isArray(cart.items) && !cart.items.some(function (i) { return i && i.requires_shipping; }));
+    }
+    const blocked = isCheckoutBlocked();
+    applyCheckoutButtonState(blocked);
+    if (!blocked) hideGateMessages();
+  }
+
+  window.__globeSelectionGate = {
+    enabled: gateEnabled,
+    isBlocked: isCheckoutBlocked,
+    reportBlocked: reportCheckoutBlocked,
+    refresh: function () { updateCheckoutGate(null); },
+  };
+
+  // Self-sufficient rather than driven by the selector: this asset is deferred
+  // and would miss the selector's first cart load. One initial read plus the
+  // shared cart pipeline keeps it current on its own.
+  if (gateEnabled && window.__globeCart) {
+    window.__globeCart.fetchCart().then(updateCheckoutGate).catch(function () {});
+    window.__globeCart.onCartEvent(function () {
+      window.__globeCart.fetchCart().then(updateCheckoutGate).catch(function () {});
+    });
+  }
+
+  // The block renders the cards and clones the checkout button on its own
+  // schedule, and the two can land either side of this deferred asset. Clone
+  // first and the refresh the block fires right after it finds no card on
+  // screen, so nothing is dimmed; then nothing recomputes until the next cart
+  // event — which is exactly how the gate came to appear only after the first
+  // quantity change, never on a fresh load.
+  //
+  // Watching the DOM covers every order the three can happen in, a drawer that
+  // renders the widget long after load included. Debounced, and the work is two
+  // selector queries against state we already hold — no cart is fetched — so a
+  // busy page pays almost nothing. Only childList is observed: the gate's own
+  // writes are attributes and styles, so it cannot wake itself.
+  if (gateEnabled) {
+    var settleTimer = null;
+    new MutationObserver(function () {
+      clearTimeout(settleTimer);
+      settleTimer = setTimeout(function () { updateCheckoutGate(null); }, 60);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  }
+})();

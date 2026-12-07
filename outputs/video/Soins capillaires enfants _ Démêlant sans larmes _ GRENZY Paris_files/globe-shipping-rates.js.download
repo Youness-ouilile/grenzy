@@ -1,0 +1,693 @@
+// Globe — shipping rates for the cart widget (GLO-478)
+//
+// Lives in an asset rather than in pickup-selector.liquid because a theme app
+// extension caps its total Liquid content at 100 KB, and the block was already
+// close to it. Configured from the block via window.globeShippingRatesConfig,
+// and announces itself with a `globe:rates-ready` event on document — the block
+// renders before this deferred script runs, so it needs the nudge to fill in
+// the prices it skipped.
+
+// ───────────────────────────────────────────────────────────────────────────
+// Shipping rates (GLO-478)
+//
+// The cart page has no shipping rates of its own, so we ask Shopify for them
+// with the only address component we know there — the localization country.
+// Rates are matched back to the carrier instances the merchant mapped in the
+// Globe app, which is what lets two instances of the same provider (PPL
+// ParcelShop vs PPL Výdejní box) show a price the customer can tell apart.
+//
+// Every rate request makes Shopify evaluate the shop's shipping profiles,
+// including our own carrier service — so this stays behind a merchant opt-in
+// and behind a cache keyed on the cart contents. Anything that fails (no
+// zone for the country, a 422 from an address Shopify considers incomplete,
+// a rate whose name matches nothing) resolves to null and simply renders no
+// price: the widget must never block on a price it could not resolve.
+// ───────────────────────────────────────────────────────────────────────────
+(function () {
+  'use strict';
+
+  // The cart-mutation hook (GLO-504) moved to globe-cart-events.js, which
+  // loads on every page; this asset is now fetched only where the widget
+  // renders (GLO-642).
+
+  var CONFIG = window.globeShippingRatesConfig || {};
+  var RATES_ENABLED = CONFIG.enabled === true;
+  var RATES_COUNTRY = (CONFIG.country || '').toLowerCase();
+  // Price ONLY from synced DB rates (/cart-prices). The live
+  // /cart/shipping_rates.json request is the one price source that WRITES to
+  // the cart — Shopify persists shipping_address[zip] (the representative
+  // "11000") onto the cart as a side effect, and that stray postal code then
+  // materialises into the checkout session (contributing to the GLO-510 stuck
+  // address). Disabled here; home delivery and any carrier without a synced
+  // rate simply show no price rather than polluting the cart.
+  var LIVE_SHOPIFY_RATES = false;
+
+  // Shopify rejects a rate request with no postal code (422 {"zip":["Enter a
+  // postal code"]}), and the cart page has no address to take one from. One
+  // representative code per country stands in, so there is exactly one rate
+  // request per cart — a signed-in customer's own code is used instead when we
+  // have it. This path is only reached for carriers the price sync did not
+  // cover; where such a shop also prices by postal code (mainland vs overseas
+  // France, island surcharges) the figure is the mainland one for everyone.
+  var FALLBACK_ZIPS = {
+    at: '1010', be: '1000', bg: '1000', hr: '10000', cy: '1010', cz: '11000',
+    dk: '1050', ee: '10111', fi: '00100', fr: '75001', de: '10115', gr: '10431',
+    hu: '1051', ie: 'D01', it: '00118', lv: 'LV-1050', lt: '01100',
+    lu: '1111', mt: 'VLT', nl: '1011', pl: '00-001', pt: '1100-148',
+    ro: '010011', sk: '81101', si: '1000', es: '28001', se: '11120',
+    gb: 'EC1A 1BB', no: '0150', ch: '8001'
+  };
+
+  function resolveZip() {
+    var own = (CONFIG.customerZip || '').trim();
+    if (own) return own;
+    return FALLBACK_ZIPS[RATES_COUNTRY] || '';
+  }
+  var CACHE_PREFIX = 'globeShippingRates:';
+  var CACHE_TTL_MS = 10 * 60 * 1000;
+
+  // "from {price}" per locale. Kept as a whole pattern rather than a bare word
+  // so languages that suffix it (hu) read correctly.
+  var FROM_PATTERNS = {
+    bg: 'от {price}', cs: 'od {price}', da: 'fra {price}', de: 'ab {price}',
+    el: 'από {price}', en: 'from {price}', es: 'desde {price}',
+    et: 'alates {price}', fi: '{price} alkaen', fr: 'à partir de {price}',
+    hr: 'od {price}', hu: '{price}-tól', it: 'da {price}', lt: 'nuo {price}',
+    lv: 'no {price}', nl: 'vanaf {price}', no: 'fra {price}', pl: 'od {price}',
+    pt: 'a partir de {price}', ro: 'de la {price}', sk: 'od {price}',
+    sl: 'od {price}', sv: 'från {price}'
+  };
+
+  // Free shipping reads as a word, not as a formatted zero. "0,00 Kč" makes a
+  // merchant's free-over-X threshold — the whole reason several of them asked
+  // for prices — look like a rendering slip rather than the offer it is.
+  var FREE_LABELS = {
+    bg: 'Безплатно', cs: 'Zdarma', da: 'Gratis', de: 'Kostenlos', el: 'Δωρεάν',
+    en: 'Free', es: 'Gratis', et: 'Tasuta', fi: 'Ilmainen', fr: 'Gratuit',
+    hr: 'Besplatno', hu: 'Ingyenes', it: 'Gratis', lt: 'Nemokamai',
+    lv: 'Bez maksas', nl: 'Gratis', no: 'Gratis', pl: 'Za darmo', pt: 'Grátis',
+    ro: 'Gratuit', sk: 'Zdarma', sl: 'Brezplačno', sv: 'Gratis'
+  };
+
+  var locale = ((window.Shopify && window.Shopify.locale) || 'en').substring(0, 2);
+  var fromPattern = FROM_PATTERNS[locale] || FROM_PATTERNS.en;
+  var freeLabel = FREE_LABELS[locale] || FREE_LABELS.en;
+
+  var inFlight = null;
+  var snapshot = null; // last resolved { rates, currency } — read synchronously by the map widget
+
+  var syncedInFlight = null;
+  var syncedSnapshot = null; // { prices: { shopProviderId: {amount, currency, from} }, shopCurrency }
+
+  // The country the prices are for. It starts as the market country and, once
+  // /cart-config is in, follows the language rule the widget itself applies
+  // (GLO-514) — otherwise a /hr/ customer offered Croatian points would be
+  // priced for Germany, which has no pickup rate at all.
+  function ratesCountry() {
+    var configPromise = window.__globeCart.getShopConfig
+      ? window.__globeCart.getShopConfig()
+      : Promise.resolve(null);
+    return configPromise
+      .then(function (shopConfig) {
+        var resolve = window.__globeCart.resolvePickupCountry;
+        var country = resolve ? resolve(shopConfig) : '';
+        if (country) RATES_COUNTRY = country;
+        return RATES_COUNTRY;
+      })
+      .catch(function () { return RATES_COUNTRY; });
+  }
+
+  // Prices Globe already holds, copied out of the shop's Shopify delivery
+  // profiles by syncCCSPrices and keyed on the ShopProvider instance. Preferred
+  // over asking Shopify for rates: exact per instance, no rate-name matching,
+  // no postal code, and it never makes Shopify run the shop's carrier service.
+  // A signed-in customer's own state, so a country split into zones by state
+  // (mainland vs Alaska + Hawaii) is priced for their zone. Only when their
+  // saved address is in the country being priced (GLO-576).
+  function provinceParam() {
+    var province = (CONFIG.customerProvince || '').trim();
+    var country = (CONFIG.customerCountry || '').trim().toLowerCase();
+    if (!province || country !== String(RATES_COUNTRY || '').toLowerCase()) return '';
+    return '&provinceCode=' + encodeURIComponent(province);
+  }
+
+  // The variants the cart ships, for a shop whose delivery profiles price
+  // products differently: the profile decides, and the profile follows the
+  // variant (GLO-909). A gift card ships under none. Left out when a line has
+  // no variant, is a bundle (it ships under the profiles of its components,
+  // which the cart does not list) or the list would not fit in a URL, and the
+  // endpoint then shows only what every profile agrees on, as before.
+  var MAX_VARIANTS = 100;
+  function shippedVariants(cart) {
+    var seen = {};
+    var ids = [];
+    var known = true;
+    ((cart && cart.items) || []).forEach(function (item) {
+      if (item.has_components) { known = false; return; }
+      if (item.requires_shipping === false) return;
+      if (!item.variant_id) { known = false; return; }
+      if (seen[item.variant_id]) return;
+      seen[item.variant_id] = true;
+      ids.push(String(item.variant_id));
+    });
+    if (!known || ids.length > MAX_VARIANTS) return '';
+    return ids.sort().join(',');
+  }
+
+  // What a price depends on besides the country. The variants belong in it:
+  // swapping a product for another of the same price can change the profile,
+  // and with it the rate, while the totals stay put.
+  function cartKey(cart) {
+    return [cart.token, cart.item_count, cart.total_price, shippedVariants(cart)].join('|');
+  }
+
+  function loadSynced() {
+    if (!RATES_ENABLED || !CONFIG.apiBaseUrl) {
+      return Promise.resolve(null);
+    }
+    if (syncedInFlight) return syncedInFlight;
+
+    syncedInFlight = Promise.all([
+      window.__globeCart.fetchCart(),
+      ratesCountry(),
+    ]).then(function (results) {
+      var cart = results[0];
+      if (!RATES_COUNTRY) return null;
+      if (!cart || !cart.token || !cart.item_count) return null;
+      // A subscription line is priced by the shop's selling-plan profile, and
+      // the sync skips those on purpose — they price subscriptions, not
+      // ordinary carts. So we hold nothing that applies to this cart, and
+      // Shopify's own rates are the only ones that know. (GLO-504)
+      var subscription = (cart.items || []).some(function (i) {
+        return !!i.selling_plan_allocation;
+      });
+      if (subscription) return null;
+      // The province is part of the key: signing in mid-session must not
+      // keep showing the price cached for the guest's zone (GLO-576).
+      var key = CACHE_PREFIX + 'synced|' + [
+        cartKey(cart), RATES_COUNTRY, provinceParam()
+      ].join('|');
+      var cached = readCache(key);
+      if (cached) { syncedSnapshot = cached; return cached; }
+
+      // Same value the CCS callback judges price tiers against, so a displayed
+      // price selects the tier a charged one would: the cart total after
+      // discounts (cart.js total_price, minor units), which is the discounted
+      // subtotal Shopify now hands the callback as order_totals. Item prices
+      // are pre-discount, so summing them promised free delivery on a cart a
+      // code had taken under the threshold; they remain the fallback only.
+      var items = cart.items || [];
+      var totalPrice = (typeof cart.total_price === 'number' && cart.total_price >= 0)
+        ? cart.total_price / 100
+        : items.reduce(function (a, i) {
+            return a + (i.price || 0) * (i.quantity || 0);
+          }, 0) / 100;
+      var totalWeight = items.reduce(function (a, i) {
+        return a + (i.grams || 0) * (i.quantity || 0);
+      }, 0) / 1000;
+
+      var variants = shippedVariants(cart);
+      var url = CONFIG.apiBaseUrl + '/cart-prices'
+        + '?countryCode=' + encodeURIComponent(RATES_COUNTRY)
+        + '&totalPrice=' + encodeURIComponent(totalPrice)
+        + '&totalWeight=' + encodeURIComponent(totalWeight)
+        + '&currency=' + encodeURIComponent(cart.currency || '')
+        + provinceParam()
+        + (variants ? '&variants=' + encodeURIComponent(variants) : '');
+
+      return fetch(url, { headers: { Accept: 'application/json' } })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          if (!data || !data.ok || !data.prices) return null;
+          var value = {
+            prices: data.prices,
+            // Home delivery answers to no carrier, so it arrives on its own.
+            home: data.home || null,
+            shopCurrency: data.shopCurrency || cart.currency || null,
+          };
+          // An empty set is cached only in memory, never for the full TTL: it is
+          // what a shop with nothing synced returns, but also what a momentary
+          // hiccup returns, and persisting the latter would suppress every price
+          // for ten minutes after the cause was fixed. Re-asking costs one call
+          // to our own endpoint, which touches no shipping profiles.
+          if (Object.keys(data.prices).length || data.home) writeCache(key, value);
+          syncedSnapshot = value;
+          return value;
+        })
+        .catch(function () { return null; });
+    }).catch(function () { return null; })
+      .then(function (value) { syncedInFlight = null; return value; });
+
+    return syncedInFlight;
+  }
+
+  // A synced price for one ShopProvider instance, already formatted.
+  //
+  // Always an exact figure. Weight and cart-value tiers are not a reason to
+  // hedge: both variables are known here, and calculateInstancePrices has
+  // already evaluated every synced_condition against them, so what comes back
+  // is the band this cart actually falls into. The entry's `from` flag — set
+  // when several rates still matched, typically a COD variant alongside the
+  // base one — is deliberately ignored: that is a payment choice made later at
+  // checkout, not an unknown in the price of shipping to this point.
+  function syncedLabel(instanceId) {
+    var entry = instanceId && syncedSnapshot && syncedSnapshot.prices[instanceId];
+    if (!entry) return '';
+    if (entry.amount === 0) return freeLabel;
+    return format(entry.amount, entry.currency || syncedSnapshot.shopCurrency);
+  }
+
+  function cacheKey(cart, zip) {
+    return CACHE_PREFIX + [
+      cartKey(cart), RATES_COUNTRY, zip,
+      // The saved method changes which rates Shopify returns, so it has to be
+      // part of the key or a stale set would be read back for the other side.
+      (cart.attributes || {}).globe_DeliveryMethod || ''
+    ].join('|');
+  }
+
+  function readCache(key) {
+    try {
+      var raw = sessionStorage.getItem(key);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (!parsed || Date.now() - parsed.ts > CACHE_TTL_MS) return null;
+      return parsed.value;
+    } catch (e) { return null; }
+  }
+
+  function writeCache(key, value) {
+    try { sessionStorage.setItem(key, JSON.stringify({ ts: Date.now(), value: value })); }
+    catch (e) { /* private mode — the in-memory snapshot still works */ }
+  }
+
+  // /cart/shipping_rates.json prices are decimal strings in the cart's
+  // presentment currency ("79.00") — major units, not cents.
+  function toAmount(price) {
+    return parseFloat(String(price == null ? '' : price).replace(',', '.'));
+  }
+
+  function load() {
+    // Disabled: this is the only price path that writes a postal code to the
+    // cart (see LIVE_SHOPIFY_RATES). Callers already treat a null result as
+    // "no live rate" and fall back to synced DB prices.
+    if (!LIVE_SHOPIFY_RATES) return Promise.resolve(null);
+    if (!RATES_ENABLED || !RATES_COUNTRY) return Promise.resolve(null);
+    var zip = resolveZip();
+    // No representative code for this country — show no price rather than ask
+    // Shopify for a rate it will refuse anyway.
+    if (!zip) return Promise.resolve(null);
+    if (inFlight) return inFlight;
+
+    inFlight = window.__globeCart.fetchCart().then(function (cart) {
+      if (!cart || !cart.token || !cart.item_count) return null;
+      var key = cacheKey(cart, zip);
+      var cached = readCache(key);
+      if (cached) { snapshot = cached; return cached; }
+      var method = (cart.attributes || {}).globe_DeliveryMethod || null;
+
+      var url = '/cart/shipping_rates.json?shipping_address%5Bcountry%5D=' +
+        encodeURIComponent(RATES_COUNTRY.toUpperCase()) +
+        '&shipping_address%5Bzip%5D=' + encodeURIComponent(zip);
+      return fetch(url, { headers: { Accept: 'application/json' } })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          var list = (data && data.shipping_rates) || null;
+          if (!list || !list.length) return null;
+          var value = {
+            currency: cart.currency || null,
+            // What the cart had saved when these rates were priced. Once a
+            // method is chosen the delivery customization hides the other
+            // side's rates, so this says what the whole list represents.
+            deliveryMethod: method,
+            rates: list.map(function (rate) {
+              return { name: rate.name || '', amount: toAmount(rate.price) };
+            }).filter(function (rate) { return rate.name && !isNaN(rate.amount); })
+          };
+          if (!value.rates.length) return null;
+          writeCache(key, value);
+          var changed = !snapshot || JSON.stringify(snapshot.rates) !== JSON.stringify(value.rates);
+          snapshot = value;
+          // The map reads prices synchronously from this snapshot, so a list
+          // rendered before a cart change would keep showing the old figures —
+          // crossing a free-shipping threshold updated the cards and left the
+          // points behind. Tell the map to redraw when the numbers actually move.
+          if (changed) {
+            try {
+              document.dispatchEvent(new CustomEvent('globe:rates-updated'));
+            } catch (e) { /* older browsers — the map simply redraws on its next pass */ }
+          }
+          return value;
+        })
+        .catch(function () { return null; });
+    }).catch(function () { return null; })
+      .then(function (value) { inFlight = null; return value; });
+
+    return inFlight;
+  }
+
+  // Same semantics as the checkout delivery-customization function: configured
+  // methods match the rate title exactly, keyword methods match on substring.
+  function rateMatches(rate, methods) {
+    if (!methods || !methods.length) return false;
+    var title = rate.name.toLowerCase();
+    return methods.some(function (method) {
+      if (!method || !method.name) return false;
+      var name = String(method.name).toLowerCase();
+      if (!name) return false;
+      if (method.matchType === 'exact') return title === name;
+      if (method.matchType === 'contains') return title.indexOf(name) !== -1;
+      return title === name || title.indexOf(name) !== -1;
+    });
+  }
+
+  // Every shipping method the merchant mapped to a pickup carrier for this country.
+  function pickupMethods(shopConfig) {
+    var methods = [];
+    ((shopConfig && shopConfig.carriers) || []).forEach(function (carrier) {
+      methods = methods.concat(methodsFor(carrier));
+    });
+    return methods;
+  }
+
+  function methodsFor(carrier) {
+    if (!carrier || !carrier.shippingMethods) return [];
+    var byCountry = carrier.shippingMethods[RATES_COUNTRY] || [];
+    var forAll = carrier.shippingMethods.all || [];
+    return byCountry.concat(forAll);
+  }
+
+  function format(amount, currency) {
+    if (amount == null || isNaN(amount)) return '';
+    try {
+      return new Intl.NumberFormat(window.Shopify && window.Shopify.locale, {
+        style: 'currency',
+        currency: currency || 'EUR'
+      }).format(amount);
+    } catch (e) {
+      return amount.toFixed(2) + (currency ? ' ' + currency : '');
+    }
+  }
+
+  // The price of the side the customer is not currently on stays true — they can
+  // switch back to it — but Shopify stops returning its rates the moment a
+  // method is saved, because the delivery customization filters them out. So
+  // each side is remembered as soon as it has been seen and reused while the
+  // other side is showing. Keyed on the cart and not on the choice, so changing
+  // the choice keeps it while changing the cart correctly drops it.
+  function cardMemoryKey(cart, zip) {
+    return CACHE_PREFIX + 'cards|' + [
+      cartKey(cart), RATES_COUNTRY, zip, provinceParam()
+    ].join('|');
+  }
+
+  // Last labels handed out, kept in memory as well as in storage so a pass that
+  // cannot even read the cart still has something to fall back on.
+  var lastCards = { home: '', pickup: '' };
+
+  // Merges what this pass resolved with what is already known, stores the union
+  // and returns it.
+  //
+  // A side resolved now wins; an empty side never clears a price already shown
+  // for this cart. Emptiness is not evidence there is no price — a single failed
+  // /cart-config is enough to produce it, and opening the map fires one — so
+  // treating it as "no price" wiped both cards and left them blank until some
+  // later pass happened to succeed. Only a different cart clears a price, and
+  // that happens on its own because the memory is keyed on the cart.
+  function rememberCards(labels) {
+    return window.__globeCart.fetchCart().then(function (cart) {
+      if (!cart || !cart.token) return keepBest(labels, lastCards);
+      var key = cardMemoryKey(cart, resolveZip());
+      var merged = keepBest(labels, readCache(key) || {});
+      if (merged.home || merged.pickup) writeCache(key, merged);
+      lastCards = merged;
+      return merged;
+    }).catch(function () { return keepBest(labels, lastCards); });
+  }
+
+  function keepBest(fresh, remembered) {
+    return {
+      home: fresh.home || remembered.home || '',
+      pickup: fresh.pickup || remembered.pickup || '',
+    };
+  }
+
+  // A delivery card covers several carriers at once, so "from" here answers a
+  // question the customer really does still face — which carrier to pick. It
+  // appears only when those carriers differ in price; one carrier, or several
+  // charging the same, reads as a plain figure.
+  // The home card's synced price, already reduced to one figure server-side.
+  // Its own `from` flag stands in for the spread formatAcrossCarriers computes.
+  function formatHome(entry, fallbackCurrency) {
+    if (!entry || entry.amount == null || isNaN(entry.amount)) return '';
+    if (entry.amount === 0) return freeLabel;
+    var text = format(entry.amount, entry.currency || fallbackCurrency);
+    if (!text) return '';
+    return entry.from ? fromPattern.replace('{price}', text) : text;
+  }
+
+  function formatAcrossCarriers(amounts, currency) {
+    var valid = amounts.filter(function (a) { return a != null && !isNaN(a); });
+    if (!valid.length) return '';
+    var min = Math.min.apply(null, valid);
+    // The cheapest option being free is worth saying plainly, and the "from"
+    // prefix is dropped with it — no language reads well as "from free".
+    if (min === 0) return freeLabel;
+    var text = format(min, currency);
+    if (!text) return '';
+    return valid.some(function (a) { return a !== min; })
+      ? fromPattern.replace('{price}', text)
+      : text;
+  }
+
+  // One carrier's own rates: the cheapest that applies, stated exactly. Several
+  // matching rates mean a variant of the same journey (COD), not a price we are
+  // unsure of.
+  function formatCheapest(amounts, currency) {
+    var valid = amounts.filter(function (a) { return a != null && !isNaN(a); });
+    if (!valid.length) return '';
+    var min = Math.min.apply(null, valid);
+    return min === 0 ? freeLabel : format(min, currency);
+  }
+
+  // Price label for one carrier instance — used by the pickup point detail.
+  // Synchronous: it reads the snapshot the card render already resolved, and
+  // returns '' when rates are not in yet rather than delaying the panel.
+  function labelForCarrier(carrier) {
+    var synced = syncedLabel(carrier && carrier.id);
+    if (synced) return synced;
+    // No synced price for this instance — a carrier-calculated rate, or one
+    // owned by another app. Fall back to matching Shopify's rates by name.
+    // Note this deliberately does not fall back to "the cheapest rate on
+    // offer" the way the selected point does: while browsing, the rates may
+    // already have been renamed for a previously chosen point, and that price
+    // says nothing about the carrier being drawn here. No price beats a
+    // borrowed one; a synced price is what makes this exact.
+    if (!snapshot) return '';
+    var methods = methodsFor(carrier);
+    var amounts = snapshot.rates
+      .filter(function (rate) { return rateMatches(rate, methods); })
+      .map(function (rate) { return rate.amount; });
+    return formatCheapest(amounts, snapshot.currency);
+  }
+
+  // Same, addressed by ShopProvider id — what a saved pickup point carries.
+  function labelForInstance(instanceId) {
+    return syncedLabel(instanceId);
+  }
+
+  // Price for a selected pickup point. Waits for the synced prices before
+  // deciding, so a point whose instance has one never triggers the Shopify
+  // rate request just to be told the same figure.
+  function labelForPoint(instanceId, methods) {
+    return loadSynced()
+      .then(function () {
+        var synced = syncedLabel(instanceId);
+        if (synced) return synced;
+        return load().then(function (rates) {
+          // With pickup saved, every rate on offer belongs to this point —
+          // including one the checkout rename has retitled to the point's own
+          // name, which matching by method name could never recognise.
+          if (rates && rates.deliveryMethod === 'pickup') {
+            return formatCheapest(
+              rates.rates.map(function (r) { return r.amount; }),
+              rates.currency,
+            );
+          }
+          return labelForMethods(methods);
+        });
+      })
+      .catch(function () { return ''; });
+  }
+
+  // Warms both sources so a synchronous caller (the map's point detail) has
+  // something to read. Cheap: each is deduplicated and cached per cart.
+  function warm() {
+    return Promise.all([loadSynced(), load()]).catch(function () { return null; });
+  }
+
+  // Price labels for the two delivery cards. Pickup = rates mapped to any
+  // carrier; home = everything else, which is how the shop's own home rates
+  // surface without Globe knowing anything about them.
+  // The two delivery cards. Pickup is priced from synced data wherever it
+  // exists; the home card has no Globe-side equivalent — it is by definition
+  // whatever the shop charges outside pickup — so it still needs Shopify's
+  // rates, and that one request is what also covers unsynced carriers.
+  function labelsForCards() {
+    var configPromise = window.__globeCart.getShopConfig
+      ? window.__globeCart.getShopConfig()
+      : Promise.resolve(null);
+
+    return Promise.all([loadSynced(), configPromise])
+      .then(function (first) {
+        var shopConfig = first[1];
+        // Which rates are pickup and which are home is knowable only from the
+        // carrier mapping. Without it every rate would fall through to the home
+        // bucket and a pickup rate would be shown as the cost of home delivery,
+        // so show no card price at all rather than a wrong one.
+        if (!shopConfig || !shopConfig.carriers) return rememberCards({ home: '', pickup: '' });
+        var carriers = shopConfig.carriers;
+        var syncedAmounts = [];
+        // The currency the synced rates are actually denominated in. On a shop
+        // selling into several markets that is not the shop's own: a Slovak
+        // zone priced at 4,50 EUR sat behind a CZK shop, and labelling it with
+        // the shop currency printed "4,50 Kč" over a euro rate — right up until
+        // the shopper opened a pickup point, whose own label reads the entry
+        // and switched to EUR in front of them (GLO-505).
+        var syncedCurrency = null;
+        var unsynced = [];
+        carriers.forEach(function (carrier) {
+          var entry = syncedSnapshot && carrier.id && syncedSnapshot.prices[carrier.id];
+          if (entry) {
+            syncedAmounts.push(entry.amount);
+            if (!syncedCurrency && entry.currency) syncedCurrency = entry.currency;
+          }
+          else unsynced.push(carrier);
+        });
+
+        // Shopify's rates are still needed for the home price, and for any
+        // carrier the sync did not cover.
+        return load().then(function (rates) {
+          // Once the customer has chosen, the delivery customization filters
+          // the rate list down to that side — and our own checkout rename can
+          // retitle a pickup rate to the point's name, which no carrier's
+          // configured method will ever match. Reading the choice is both
+          // exact and immune to renaming, where matching by name would put a
+          // pickup rate on the home card. The other side's price is genuinely
+          // unknown at that moment, so it is left blank rather than guessed.
+          // Home is the shop's own rate, so a synced figure beats asking
+          // Shopify: it is the price the merchant set for this market, where
+          // /cart/shipping_rates.json answers a foreign one with a conversion
+          // and a fee on top (GLO-505). It also survives the delivery
+          // customization filtering the other side out.
+          var homeSynced = formatHome(
+            syncedSnapshot && syncedSnapshot.home,
+            syncedCurrency || (syncedSnapshot && syncedSnapshot.shopCurrency),
+          );
+
+          if (rates && rates.deliveryMethod === 'pickup') {
+            return rememberCards({
+              home: homeSynced,
+              pickup: formatAcrossCarriers(
+                syncedAmounts.concat(rates.rates.map(function (r) { return r.amount; })),
+                syncedCurrency || (rates && rates.currency) || (syncedSnapshot && syncedSnapshot.shopCurrency) || null,
+              ),
+            });
+          }
+          if (rates && rates.deliveryMethod === 'home') {
+            return rememberCards({
+              home: homeSynced || formatAcrossCarriers(
+                rates.rates.map(function (r) { return r.amount; }),
+                rates.currency,
+              ),
+              pickup: formatAcrossCarriers(
+                syncedAmounts,
+                syncedCurrency || rates.currency || (syncedSnapshot && syncedSnapshot.shopCurrency),
+              ),
+            });
+          }
+
+          // Live rates come back in the currency the cart is presented in, so
+          // either source is right for this market — but the shop's own
+          // currency is only a last resort, never the label for a rate we hold
+          // in another one.
+          var currency =
+            syncedCurrency ||
+            (rates && rates.currency) ||
+            (syncedSnapshot && syncedSnapshot.shopCurrency) ||
+            null;
+          // One amount per carrier, so a carrier's own COD variant never reads
+          // as a spread — only a real difference between carriers does.
+          var pickup = syncedAmounts.slice();
+          var home = [];
+
+          if (rates) {
+            unsynced.forEach(function (carrier) {
+              var methods = methodsFor(carrier);
+              var own = rates.rates
+                .filter(function (rate) { return rateMatches(rate, methods); })
+                .map(function (rate) { return rate.amount; })
+                .filter(function (a) { return a != null && !isNaN(a); });
+              if (own.length) pickup.push(Math.min.apply(null, own));
+            });
+
+            // Anything mapped to a carrier is pickup even when its price came
+            // from the sync — it must not leak into the home figure. What is
+            // left are the shop's own home rates, genuinely distinct options.
+            var allPickupMethods = pickupMethods(shopConfig);
+            rates.rates.forEach(function (rate) {
+              if (!rateMatches(rate, allPickupMethods)) home.push(rate.amount);
+            });
+          }
+
+          return rememberCards({
+            home: homeSynced || formatAcrossCarriers(home, currency),
+            pickup: formatAcrossCarriers(pickup, currency)
+          });
+        });
+      })
+      .catch(function () { return rememberCards({ home: '', pickup: '' }); });
+  }
+
+  // Price label for an explicit set of shipping methods — the ones stored on a
+  // selected pickup point. Falls back to the pickup group price when the point
+  // carries none (points saved before instances were tracked).
+  function labelForMethods(methods) {
+    return Promise.all([
+      load(),
+      methods && methods.length
+        ? null
+        : (window.__globeCart.getShopConfig
+            ? window.__globeCart.getShopConfig()
+            : null),
+    ]).then(function (results) {
+      var rates = results[0];
+      if (!rates) return '';
+      var use =
+        methods && methods.length ? methods : pickupMethods(results[1]);
+      var amounts = rates.rates
+        .filter(function (rate) { return rateMatches(rate, use); })
+        .map(function (rate) { return rate.amount; });
+      return formatCheapest(amounts, rates.currency);
+    }).catch(function () { return ''; });
+  }
+
+  window.__globeRates = {
+    enabled: RATES_ENABLED,
+    // The country the rates were priced for. The map has its own country
+    // selector, so a caller must not present these prices for a different one.
+    // A getter: the value settles only once ratesCountry() has run.
+    get country() { return RATES_COUNTRY; },
+    load: load,
+    labelsForCards: labelsForCards,
+    labelForCarrier: labelForCarrier,
+    labelForInstance: labelForInstance,
+    labelForPoint: labelForPoint,
+    labelForMethods: labelForMethods,
+    warm: warm
+  };
+
+  // The block renders before this deferred asset runs, so its first pass finds
+  // no __globeRates and leaves the price slots empty. This is the nudge back.
+  document.dispatchEvent(new CustomEvent('globe:rates-ready'));
+})();
