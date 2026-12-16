@@ -186,6 +186,8 @@ body.top-button-visible #toTop:active{transform:scale(.97);}
 
 
 /* Lazy images fade in after decoding to keep image loading gentle. */
-img.lazy-smooth{opacity:0;transition:opacity .32s ease;}
-img.lazy-smooth.is-loaded{opacity:1;}
-@media(prefers-reduced-motion:reduce){img.lazy-smooth{transition:none;}}
+
+/* Progressive section reveal on scroll. Content stays visible when scripts are unavailable. */
+.scroll-reveal-pending{opacity:0;transform:translate3d(0,22px,0);transition:opacity .65s cubic-bezier(.22,1,.36,1),transform .65s cubic-bezier(.22,1,.36,1);will-change:opacity,transform}
+.scroll-reveal-visible{opacity:1;transform:none}
+@media(prefers-reduced-motion:reduce){.scroll-reveal-pending{opacity:1;transform:none;transition:none;will-change:auto}}
